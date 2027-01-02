@@ -94,40 +94,6 @@ function pruneApps(
   return pruneAppEntries(Object.entries(apps), limit, pinnedApp);
 }
 
-function mergeApps(
-  left: Readonly<Record<string, number>> | undefined,
-  right: Readonly<Record<string, number>> | undefined,
-): Record<string, number> | undefined {
-  if (!left && !right) return undefined;
-  const combined = new Map<string, number>();
-  for (const source of [left, right]) {
-    if (!source) continue;
-    for (const [rawKey, rawCount] of Object.entries(source)) {
-      const key = normalizeAppId(rawKey);
-      const count = positiveCount(rawCount);
-      if (key && count > 0) combined.set(key, (combined.get(key) ?? 0) + count);
-    }
-  }
-  return pruneAppEntries(combined);
-}
-
-function mergeBuckets(
-  left: Readonly<Partial<Record<TimeBucket, number>>> | undefined,
-  right: Readonly<Partial<Record<TimeBucket, number>>> | undefined,
-): Partial<Record<TimeBucket, number>> | undefined {
-  if (!left && !right) return undefined;
-  const combined: Partial<Record<TimeBucket, number>> = {};
-  let hasAny = false;
-  for (const bucket of TIME_BUCKETS) {
-    const count = positiveCount(left?.[bucket]) + positiveCount(right?.[bucket]);
-    if (count > 0) {
-      combined[bucket] = count;
-      hasAny = true;
-    }
-  }
-  return hasAny ? combined : undefined;
-}
-
 export function contextualWeight(used: Used | undefined, context?: UsageContext): number {
   if (used === undefined) return 0;
   const uses = positiveCount(used.uses);
@@ -154,32 +120,6 @@ export function contextualWeight(used: Used | undefined, context?: UsageContext)
 
   return baseFreq + recency + appBoost + bucketBoost;
 }
-
-export type LegacyLibraryToolId = 'links' | 'snippets' | 'notes';
-
-export const LEGACY_LIBRARY_ITEMS_KEY = 'maka.quick-library.items';
-const LEGACY_LIBRARY_USAGE_PREFIX = 'quick-library-ui/tool/';
-const LEGACY_LIBRARY_NOTES_USAGE_PREFIX = 'quick-library-ui/notes/';
-
-const LEGACY_USAGE_KEYS: readonly (readonly [legacy: string, current: string])[] = [
-  ['conversations-ui/quickConversations/history', 'quick-qa-ui/tool/history'],
-  ['quick-chat-ui/tool/bot', 'quick-chat-ui/tool/baka'],
-  ['conversations-ui/quickConversations/bot', 'quick-chat-ui/tool/baka'],
-  ['maka.quick-chat/bot', 'maka.quick-chat/baka'],
-  ['conversations-ui/quickConversations/sessions', 'quick-chat-ui/tool/sessions'],
-  ['quick-library-ui/tool/links', 'quick-library-ui/links/links'],
-  ['quick-library-ui/tool/snippets', 'quick-library-ui/snippets/snippets'],
-  ['quick-library-ui/tool/notes', 'quick-notes-ui/tool/notes'],
-  ['quick-library-ui/notes/notes', 'quick-notes-ui/tool/notes'],
-];
-
-const STATIC_LEGACY_LIBRARY_IDS = new Set(['links', 'snippets', 'notes']);
-
-const LIBRARY_KIND_TO_TOOL_ID: Readonly<Record<string, LegacyLibraryToolId>> = {
-  link: 'links',
-  snippet: 'snippets',
-  note: 'notes',
-};
 
 function sanitizeUsedEntry(raw: unknown): Used | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
@@ -241,109 +181,6 @@ export function parseUsage(stored: string | null): Usage {
     if (valid !== null) clean[key] = valid;
   }
   return clean;
-}
-
-export function hasLegacyLibraryItemUsage(usage: Usage): boolean {
-  return Object.keys(usage).some(
-    (key) =>
-      key.startsWith(LEGACY_LIBRARY_USAGE_PREFIX) &&
-      !STATIC_LEGACY_LIBRARY_IDS.has(key.slice(LEGACY_LIBRARY_USAGE_PREFIX.length)),
-  );
-}
-
-export function parseLibraryToolKinds(
-  stored: string | null,
-): ReadonlyMap<string, LegacyLibraryToolId> {
-  const map = new Map<string, LegacyLibraryToolId>();
-  if (stored === null) return map;
-  const parsed: unknown = JSON.parse(stored);
-  if (!Array.isArray(parsed)) throw new Error('Quick library items are damaged.');
-  for (const item of parsed) {
-    if (typeof item !== 'object' || item === null) continue;
-    const { id, kind } = item as { id?: unknown; kind?: unknown };
-    if (typeof id !== 'string' || typeof kind !== 'string') continue;
-    const toolId = LIBRARY_KIND_TO_TOOL_ID[kind];
-    if (toolId) map.set(id, toolId);
-  }
-  return map;
-}
-
-function mergeUsed(existing: Used | undefined, legacy: unknown): Used | undefined {
-  const validExisting = existing === undefined ? null : sanitizeUsedEntry(existing);
-  const validLegacy = sanitizeUsedEntry(legacy);
-  if (validLegacy === null) return validExisting ?? undefined;
-  if (validExisting === null) return validLegacy;
-  const apps = mergeApps(validExisting.apps, validLegacy.apps);
-  const buckets = mergeBuckets(validExisting.buckets, validLegacy.buckets);
-  return {
-    uses: validExisting.uses + validLegacy.uses,
-    lastUsed: Math.max(validExisting.lastUsed, validLegacy.lastUsed),
-    ...(apps ? { apps } : {}),
-    ...(buckets ? { buckets } : {}),
-  };
-}
-
-export function migrateUsage(
-  usage: Usage,
-  libraryKinds?: ReadonlyMap<string, LegacyLibraryToolId> | null,
-): { value: Usage; migrated: boolean } {
-  let migrated = false;
-  let next: Record<string, Used> | null = null;
-  for (const [legacyKey, currentKey] of LEGACY_USAGE_KEYS) {
-    if (!Object.hasOwn(usage, legacyKey)) continue;
-    if (next === null) next = { ...usage };
-    const legacy = next[legacyKey];
-    delete next[legacyKey];
-    const merged = mergeUsed(next[currentKey], legacy);
-    if (merged !== undefined) {
-      next[currentKey] = merged;
-    } else {
-      delete next[currentKey];
-    }
-    migrated = true;
-  }
-  const noteSource = next ?? usage;
-  for (const key of Object.keys(noteSource)) {
-    if (!key.startsWith(LEGACY_LIBRARY_NOTES_USAGE_PREFIX)) continue;
-    const itemId = key.slice(LEGACY_LIBRARY_NOTES_USAGE_PREFIX.length);
-    if (!itemId || itemId === 'notes') continue;
-    if (next === null) next = { ...usage };
-    const legacy = next[key];
-    delete next[key];
-    const currentKey = `quick-notes-ui/tool/${itemId}`;
-    const merged = mergeUsed(next[currentKey], legacy);
-    if (merged !== undefined) {
-      next[currentKey] = merged;
-    } else {
-      delete next[currentKey];
-    }
-    migrated = true;
-  }
-  if (libraryKinds !== undefined && libraryKinds !== null) {
-    const source = next ?? usage;
-    for (const key of Object.keys(source)) {
-      if (!key.startsWith(LEGACY_LIBRARY_USAGE_PREFIX)) continue;
-      if (next === null) next = { ...usage };
-      const legacy = next[key];
-      delete next[key];
-      const itemId = key.slice(LEGACY_LIBRARY_USAGE_PREFIX.length);
-      const toolId = libraryKinds.get(itemId);
-      if (toolId) {
-        const currentKey =
-          toolId === 'notes'
-            ? `quick-notes-ui/tool/${itemId}`
-            : `quick-library-ui/${toolId}/${itemId}`;
-        const merged = mergeUsed(next[currentKey], legacy);
-        if (merged !== undefined) {
-          next[currentKey] = merged;
-        } else {
-          delete next[currentKey];
-        }
-      }
-      migrated = true;
-    }
-  }
-  return { value: next ?? usage, migrated };
 }
 
 function usedEntry(usage: Usage, key: string): Used | undefined {
@@ -674,20 +511,8 @@ export function createUsagePersistence(options: UsagePersistenceOptions) {
   const initPromise = Promise.resolve(options.prepare ? options.prepare() : undefined)
     .catch(() => undefined)
     .then(() => options.storage.getItem(options.usageKey))
-    .then(async (stored) => {
-      const parsed = parseUsage(stored);
-      let libraryKinds: ReturnType<typeof parseLibraryToolKinds> | null = null;
-      if (hasLegacyLibraryItemUsage(parsed)) {
-        try {
-          libraryKinds = parseLibraryToolKinds(
-            await options.storage.getItem(LEGACY_LIBRARY_ITEMS_KEY),
-          );
-        } catch {
-          libraryKinds = null;
-        }
-      }
-      const { value, migrated } = migrateUsage(parsed, libraryKinds);
-      let merged = value;
+    .then((stored) => {
+      let merged = parseUsage(stored);
       for (const entry of pendingRecords) {
         merged = recordUse(merged, entry.key, entry.at, entry.context);
       }
@@ -697,7 +522,7 @@ export function createUsagePersistence(options: UsagePersistenceOptions) {
       current = merged;
       options.onChange(merged);
       options.onLoaded();
-      if (migrated || hadPending) {
+      if (hadPending) {
         const serialized = JSON.stringify(merged);
         saving = saving
           .then(() => options.storage.setItem(options.usageKey, serialized))

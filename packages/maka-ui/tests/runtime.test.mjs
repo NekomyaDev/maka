@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { MODAL_RADIUS, PILL, presetLooks, resolveTheme } from '@maka-agent/ui/tokens';
+import { presetLooks, resolveTheme } from '@maka-agent/ui/tokens';
 import {
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   UI_RUNTIME_CONTRACT_VERSION,
@@ -100,7 +100,7 @@ test('createUiThemeAdapter tracks live ResolvedTheme changes reactively across L
   assert.equal(adapter.radius(12), 0);
 });
 
-test('resolveThemeFromUiTheme returns host resolved() directly and falls back cleanly for legacy UiTheme hosts', () => {
+test('resolveThemeFromUiTheme returns host resolved() directly and falls back to default preset when absent', () => {
   const full = resolveTheme({
     look: presetLooks.morandi,
     environment: { systemColorScheme: 'light', os: 'macos', idiom: 'desktop' },
@@ -108,44 +108,21 @@ test('resolveThemeFromUiTheme returns host resolved() directly and falls back cl
   const adapter = createUiThemeAdapter(() => full);
   assert.equal(resolveThemeFromUiTheme(adapter), full);
 
-  // Legacy UiTheme without resolved() must preserve surfaces.*, radius(), and lineWidth()
-  const legacyTheme = {
-    isDark: () => false,
-    colors: {
-      ...full.colors,
-      background: '#f5efe6',
-      text: '#1f1b16',
-      chrome: '#ede6da',
-      panel: '#f5efe6',
-      sheet: '#faf6ef',
-      card: '#f2ebe0',
-      cardRaised: '#e8dfd0',
-      floating: '#fffdf9',
-      floatingRaised: '#e8dfd0',
-    },
-    radius: (n) => (n >= PILL ? 16 : n * 2),
-    lineWidth: () => 2,
-  };
-  const derived = resolveThemeFromUiTheme(legacyTheme);
-  assert.equal(derived.dark, false);
-  assert.equal(derived.appearance, 'light');
-  assert.equal(derived.colors.background, '#f5efe6');
-  assert.equal(derived.colors.text, '#1f1b16');
-  assert.equal(derived.surfaces.canvas.background, '#ede6da');
-  assert.equal(derived.surfaces.panel.background, '#f5efe6');
-  assert.equal(derived.surfaces.group.background, '#f2ebe0');
-  assert.equal(derived.surfaces.sheet.background, '#faf6ef');
-  assert.equal(derived.surfaces.inline.background, '#e8dfd0');
-  assert.equal(derived.surfaces.floating.background, '#fffdf9');
-  assert.equal(derived.surfaces.modal.background, '#fffdf9');
-  assert.equal(derived.surfaces.sheet.states.rest, '#faf6ef');
-  assert.equal(derived.surfaces.floating.borderWidth, 2);
-  assert.equal(derived.geometry.lineWidth, 2);
-  assert.equal(derived.geometry.controlRadius, 16);
-  assert.equal(derived.geometry.modalRadius, MODAL_RADIUS * 2);
-  assert.equal(resolveThemeCornerRadius(derived, { kind: 'row' }), 16);
-  assert.equal(resolveThemeCornerRadius(derived, { kind: 'tooltip' }), 12);
-  assert.equal(resolveThemeNominalRadius(derived, 10), 20);
+  const fallback = resolveThemeFromUiTheme(null, {
+    systemColorScheme: 'dark',
+    os: 'macos',
+    idiom: 'desktop',
+  });
+  assert.equal(fallback.dark, true);
+  assert.equal(fallback.appearance, 'dark');
+  assert.equal(
+    resolveThemeCornerRadius(full, { kind: 'row' }),
+    resolveThemeCornerRadius(adapter.resolved(), { kind: 'row' }),
+  );
+  assert.equal(
+    resolveThemeNominalRadius(full, 10),
+    resolveThemeNominalRadius(adapter.resolved(), 10),
+  );
 });
 
 test('createRuntimeRegistry handles out-of-order disposal without resurrecting unmounted runtimes', () => {

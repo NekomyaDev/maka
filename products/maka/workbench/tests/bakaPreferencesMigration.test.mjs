@@ -24,16 +24,8 @@ import {
   SIDEBAR_PREFERENCES_STORAGE_KEY,
   loadSidebarPreferencesFromStorage,
 } from '../../../../plugins/shared/sidebarPreferencesCore.ts';
-import {
-  COMPOSER_HINTS_STORAGE_KEY,
-  createCapabilityHintStore,
-} from '../../../../plugins/agent/conversations/ui/composerCapabilityHints.ts';
 import { migrateChoices } from '../../../../plugins/shared/quick-commands.ts';
-import {
-  createUsagePersistence,
-  migrateUsage,
-  parseUsage,
-} from '../../../../plugins/shared/quick-results.ts';
+import { createUsagePersistence, parseUsage } from '../../../../plugins/shared/quick-results.ts';
 
 function makeMemoryStorage(initial = {}) {
   const data = new Map(Object.entries(initial));
@@ -114,49 +106,6 @@ test('sidebar preferences propagate storage failures without overwriting unread 
   );
 });
 
-test('composerCapabilityHints migrates legacy makabot.* dismissed IDs to makabaka.*, deduplicates, preserves workspace hints, and writes back once', async () => {
-  const storage = makeMemoryStorage({
-    [COMPOSER_HINTS_STORAGE_KEY]: JSON.stringify({
-      dismissed: [
-        'makabot.channels',
-        'makabot.schedule',
-        'makabot.quickTools',
-        'makabot.notes',
-        'makabaka.notes',
-        'workspace.overview',
-      ],
-    }),
-  });
-
-  const store = createCapabilityHintStore(storage);
-  await store.ready();
-
-  // All 4 makabaka hints are already retired, so pick returns null.
-  assert.equal(
-    store.pick('makabaka', 'seed-1', (key) => key),
-    null,
-  );
-  // Persisted storage was rewritten in place with deduplicated makabaka.* + workspace.overview.
-  assert.equal(storage.writes.length, 1);
-  const saved = JSON.parse(storage.data.get(COMPOSER_HINTS_STORAGE_KEY));
-  assert.deepEqual(
-    new Set(saved.dismissed),
-    new Set([
-      'makabaka.channels',
-      'makabaka.schedule',
-      'makabaka.quickTools',
-      'makabaka.notes',
-      'workspace.overview',
-    ]),
-  );
-  assert.equal(saved.dismissed.length, 5);
-
-  // Second load does not write again.
-  const store2 = createCapabilityHintStore(storage);
-  await store2.ready();
-  assert.equal(storage.writes.length, 1);
-});
-
 test('quick-commands migrateChoices merges shortcut and alias per field when legacy and current keys coexist', () => {
   // Current has alias only, legacy has shortcut and older alias -> keep current alias, inherit legacy shortcut.
   const merged = migrateChoices({
@@ -189,7 +138,7 @@ test('quick-commands migrateChoices merges shortcut and alias per field when leg
   });
 });
 
-test('quick-results parseUsage and migrateUsage drop corrupted entries without contaminating valid counts or producing string concatenation', () => {
+test('quick-results parseUsage drops corrupted entries without contaminating valid counts', () => {
   const raw = JSON.stringify({
     'quick-chat-ui/tool/bot': { uses: '5', lastUsed: 100 },
     'quick-chat-ui/tool/baka': { uses: 3, lastUsed: 200 },
@@ -212,17 +161,6 @@ test('quick-results parseUsage and migrateUsage drop corrupted entries without c
     uses: 7,
     lastUsed: 400,
     apps: { 'com.apple.Safari': 2 },
-  });
-
-  // Even when migrateUsage is called directly with unvalidated corrupted legacy payloads, it must not produce "53" or NaN/null.
-  const direct = migrateUsage({
-    'quick-chat-ui/tool/bot': { uses: '5', lastUsed: 100 },
-    'quick-chat-ui/tool/baka': { uses: 3, lastUsed: 200 },
-    'maka.quick-chat/bot': null,
-  });
-  assert.equal(direct.migrated, true);
-  assert.deepEqual(direct.value, {
-    'quick-chat-ui/tool/baka': { uses: 3, lastUsed: 200 },
   });
 });
 

@@ -142,7 +142,7 @@ export function memoryIssue() {
 function animateAttachmentChange() {
   if (reduceMotion()) return;
   const fade = { type: 'easeInEaseOut', property: 'opacity' } as const;
-  LayoutAnimation.configureNext({ duration: motion.fast, create: fade, delete: fade });
+  LayoutAnimation.configureNext({ duration: motion.listExit, create: fade, delete: fade });
 }
 
 function release(item: DraftAttachment) {

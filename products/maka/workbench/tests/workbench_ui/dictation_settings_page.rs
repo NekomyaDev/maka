@@ -102,10 +102,6 @@ impl DictationTestHost {
         vec![json!({ "id": "built-in-mic", "name": "MacBook Pro Microphone" })]
     }
 
-    pub fn legacy_dictation_key(&self) -> bool {
-        false
-    }
-
     pub fn query(&self, endpoint: String, method: String, input: Value) -> Result<Value, String> {
         {
             let mut state = self.state.lock().unwrap();

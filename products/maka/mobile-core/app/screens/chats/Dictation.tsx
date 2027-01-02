@@ -299,7 +299,7 @@ function status(current: Recording) {
 export function DictationStatus(props: { recording: Recording }) {
   const fade = reduceMotion()
     ? undefined
-    : createMotion({ enter: 'fadeIn', duration: motion.fast });
+    : createMotion({ enter: 'fadeIn', duration: motion.indicatorIn });
   const transcript = () => (props.recording.phase === 'listening' ? props.recording.text : '');
   return (
     <View

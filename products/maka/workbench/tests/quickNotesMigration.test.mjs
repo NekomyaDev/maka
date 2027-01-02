@@ -48,7 +48,7 @@ function memoryStorage(initial) {
   };
 }
 
-test('migrateLegacyQuickNotes migrates usage first, creates Host notes with original UUIDs, and preserves links/snippets', async () => {
+test('migrateLegacyQuickNotes creates Host notes with original UUIDs and preserves links/snippets', async () => {
   const storage = memoryStorage({
     'maka.quick-library.items': JSON.stringify([
       { id: 'link-1', kind: 'link', name: 'Docs', value: 'https://example.com' },
@@ -56,11 +56,6 @@ test('migrateLegacyQuickNotes migrates usage first, creates Host notes with orig
       { id: 'note-2', kind: 'note', name: 'Already headed', value: '# Already headed\n\nBody' },
       { id: 'snip-1', kind: 'snippet', name: 'Sign', value: 'Thanks' },
     ]),
-    'maka.quick-launcher.usage': JSON.stringify({
-      'quick-library-ui/tool/note-1': { uses: 4, lastUsed: 100 },
-      'quick-library-ui/notes/note-2': { uses: 2, lastUsed: 200 },
-      'quick-library-ui/tool/link-1': { uses: 3, lastUsed: 150 },
-    }),
   });
   const created = [];
 
@@ -82,13 +77,6 @@ test('migrateLegacyQuickNotes migrates usage first, creates Host notes with orig
     remaining.map((item) => item.id),
     ['link-1', 'snip-1'],
   );
-
-  const migratedUsage = JSON.parse(storage.map.get('maka.quick-launcher.usage'));
-  assert.deepEqual(migratedUsage, {
-    'quick-notes-ui/tool/note-1': { uses: 4, lastUsed: 100 },
-    'quick-notes-ui/tool/note-2': { uses: 2, lastUsed: 200 },
-    'quick-library-ui/links/link-1': { uses: 3, lastUsed: 150 },
-  });
 });
 
 test('migrateLegacyQuickNotes treats notes_already_exists as idempotent and keeps legacy data on transient failure', async () => {

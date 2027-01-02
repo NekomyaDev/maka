@@ -29,8 +29,8 @@ export function verifyUiRuntimeContract(context: UiContext): void {
   const ui: UiToolkit | undefined = context.ui;
   if (!ui) return;
 
-  const resolved: UiResolvedTheme | undefined = ui.theme.resolved?.();
-  if (resolved) {
+  const resolved: UiResolvedTheme = ui.theme.resolved();
+  {
     const _appearance: 'light' | 'dark' = resolved.appearance;
     const _elevation: 'flat' | 'lifted' | 'own' = resolved.geometry.elevation;
     const _modalBg: string = resolved.surfaces.modal.background;

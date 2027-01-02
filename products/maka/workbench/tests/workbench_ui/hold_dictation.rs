@@ -128,10 +128,6 @@ impl HoldDictationTestHost {
         "granted".into()
     }
 
-    pub fn legacy_dictation_key(&self) -> bool {
-        false
-    }
-
     pub fn message_dictation(&self) -> Instance<FakeMessageDictation> {
         Instance::new(FakeMessageDictation {
             state: Arc::clone(&self.state),

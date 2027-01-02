@@ -1682,10 +1682,6 @@ impl ApplicationHost {
         execute(owner.clone(), async move { owner.realtime.next().await }).await
     }
 
-    pub fn legacy_dictation_key(&self) -> bool {
-        dictation::legacy_key()
-    }
-
     pub fn message_dictation(&self) -> Result<Instance<dictation::MessageDictation>, String> {
         Ok(Instance::new(dictation::MessageDictation::new(
             self.owner.clone(),

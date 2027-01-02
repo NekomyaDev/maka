@@ -1248,7 +1248,6 @@ class WebHostRuntime {
       authorizeDictationMicrophone: async () => ({ authorized: false }),
       cancelMicrophoneRequest: () => {},
       dictationStoragePrefix: () => 'web-dictation',
-      legacyDictationKey: () => 'web-dictation',
       messageDictation: async () => null,
       desktopPermissionSettings: async () => null,
       hostPermissionSettings: async () => null,

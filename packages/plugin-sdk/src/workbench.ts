@@ -815,7 +815,7 @@ export interface UiTheme {
    * Reactive accessor returning the active `ResolvedTheme` snapshot from the host UI root.
    * Structurally identical to `ResolvedTheme` in `@maka-agent/ui/tokens`.
    */
-  resolved?(): UiResolvedTheme;
+  resolved(): UiResolvedTheme;
 }
 
 export interface UiToastAction {

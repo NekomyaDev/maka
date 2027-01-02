@@ -26,14 +26,8 @@ import {
   recordable,
   typingShortcut,
 } from '../quick-commands';
-import type {
-  CatalogMutationResult,
-  RealtimeProtocol,
-  SettingsConnectionsPage,
-  SettingsConnectionsRead,
-} from '../../../packages/plugin-sdk/src/generated/runtime';
+import type { RealtimeProtocol } from '../../../packages/plugin-sdk/src/generated/runtime';
 import { createHost, uiHost } from './host';
-import { settingsValue } from '../settingsReply';
 import { currentLocale, tr } from './locale';
 import { toast } from '../toastStore';
 
@@ -206,92 +200,19 @@ const idle: Snapshot = {
   error: null,
 };
 
-async function migrateConnection(provider: 'openai' | 'google' | 'modelbest', baseUrl: string) {
-  const local = createHost(uiHost);
-  let request: SettingsConnectionsRead = { kind: 'start' };
-  let official: string | null = null;
-  const slugs = new Set<string>();
-  for (;;) {
-    const page: SettingsConnectionsPage = await local.query('settings', 'connections', request);
-    if (page.kind !== 'ready')
-      throw new Error(tr('These settings changed elsewhere. Reload before saving again.'));
-    for (const row of page.connections) {
-      if (provider === 'modelbest') slugs.add(row.slug);
-      if (
-        !row.enabled ||
-        row.provider.packageId !== 'maka.providers' ||
-        row.provider.name !== provider
-      )
-        continue;
-      const detail = await local.query('settings', 'connection', row.basis);
-      if (detail.kind !== 'ready') continue;
-      const url = detail.target.configuration.baseUrl;
-      if (typeof url !== 'string') continue;
-      const normalized = new URL(url).toString();
-      const { connectionId } = row.basis;
-      if (provider === 'modelbest') {
-        if (normalized === baseUrl) return connectionId;
-        continue;
-      }
-      if (normalized.replace(/\/+$/, '') !== baseUrl) continue;
-      const credential = await local.query('settings', 'credentialStatus', {
-        locator: { scope: 'connection', kind: 'provider', connectionId },
-      });
-      if (credential.kind !== 'status' || !credential.status.configured) continue;
-      if (connectionId === page.defaultTarget?.connectionId) return connectionId;
-      official ??= connectionId;
-    }
-    if (page.next === null) {
-      if (provider !== 'modelbest') return official;
-      let slug = 'minicpm';
-      for (let n = 2; slugs.has(slug); n++) slug = 'minicpm-' + n;
-      const attempt = await local.settingsMutation(
-        'settings',
-        'create',
-        {
-          expectedCatalogRevision: page.revision,
-          connection: {
-            slug,
-            name: 'MiniCPM-o',
-            enabled: true,
-            enabledModelIds: [],
-            provider: {
-              packageId: 'maka.providers',
-              entryId: 'maka.providers',
-              scope: 'profile',
-              name: 'modelbest',
-            },
-            configuration: { baseUrl },
-          },
-        },
-        null,
-      );
-      const result = settingsValue(attempt.reply) as CatalogMutationResult;
-      if (result.kind !== 'committed' || !result.connection)
-        throw new Error(
-          tr(
-            'Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.',
-            { reason: result.kind },
-          ),
-        );
-      return result.connection.connectionId;
-    }
-    request = { kind: 'continue', revision: page.revision, offset: page.next };
-  }
-}
-
-function parsePreferences(raw: string) {
+function parsePreferences(raw: string): { value: Preferences; migrated: boolean } | null {
   const value = JSON.parse(raw);
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof value.backend === 'string' &&
+    !Object.hasOwn(protocols, value.backend)
+  ) {
+    return null;
+  }
   const apple = platform.os === 'macos';
   const keys = recordable(apple);
-  const backend: Backend =
-    value?.backend === 'mini'
-      ? 'minicpm'
-      : value?.backend === 'openai'
-        ? 'openai_live'
-        : value?.backend === 'gemini'
-          ? 'gemini_live'
-          : value?.backend;
+  const backend: Backend = value?.backend;
   const callMode: CallMode =
     value?.callMode === undefined
       ? 'realtime'
@@ -317,11 +238,6 @@ function parsePreferences(raw: string) {
     (value.call !== null && !keys.includes(value.call))
   )
     throw new Error('Invalid Baka realtime preferences');
-  const legacyCloud = value.backend === 'openai' || value.backend === 'gemini';
-  const legacyMini =
-    typeof value.url === 'string' &&
-    value.url.trim() &&
-    (value.url !== 'http://127.0.0.1:19095' || (value.enabled && backend === 'minicpm'));
   return {
     value: {
       enabled: value.enabled,
@@ -338,9 +254,7 @@ function parsePreferences(raw: string) {
       hold: value.hold,
       call: value.call,
     },
-    legacyCloud,
-    miniAddress: legacyMini ? (value.url as string) : undefined,
-    migrated: !hasTyping || backend !== value.backend || Object.hasOwn(value, 'url'),
+    migrated: !hasTyping,
   };
 }
 
@@ -408,33 +322,11 @@ function createRealtime() {
     try {
       const raw = await Storage.getItem(storageKey);
       if (raw !== null) {
-        const { value, migrated, legacyCloud, miniAddress } = parsePreferences(raw);
-        if (!value.connectionId && (legacyCloud || miniAddress)) {
-          // null requires an explicit choice. Only a new destination may use an automatic match.
-          value.connectionId = null;
-          try {
-            if (legacyCloud) {
-              value.connectionId =
-                value.backend === 'openai_live'
-                  ? await migrateConnection('openai', 'https://api.openai.com/v1')
-                  : await migrateConnection(
-                      'google',
-                      'https://generativelanguage.googleapis.com/v1beta',
-                    );
-            }
-            if (miniAddress) {
-              const baseUrl = new URL(
-                miniAddress.trim().replace(/^ws(s?):/i, 'http$1:'),
-              ).toString();
-              const imported = await migrateConnection('modelbest', baseUrl);
-              if (value.backend === 'minicpm') value.connectionId = imported;
-            }
-          } catch (reason) {
-            error.set(report(reason));
-          }
+        const parsed = parsePreferences(raw);
+        if (parsed) {
+          if (parsed.migrated) save(parsed.value);
+          else preferences.set(parsed.value);
         }
-        if (migrated) save(value);
-        else preferences.set(value);
       }
       ready.set(true);
     } catch (reason) {

@@ -68,7 +68,6 @@ maka-ui-support.workspace = true
 nsh-core.workspace = true
 nsh-engine = { workspace = true, features = ["net", "shader"] }
 nsh-base.workspace = true
-reqwest = { workspace = true, features = ["multipart"] }
 tempfile.workspace = true
 regex.workspace = true
 serde_json.workspace = true
@@ -101,6 +100,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 nsh-system-controls.workspace = true
+reqwest.workspace = true
 nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing", default-features = false }
 nsh-bundler = { workspace = true, features = ["bundle"] }
 # The ui_types example writes the specs' TypeScript, which only this feature keeps.

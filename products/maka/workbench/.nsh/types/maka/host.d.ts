@@ -639,7 +639,6 @@ export declare class ApplicationHost {
   muteRealtime(muted: boolean): void;
   sendRealtimeText(text: string): Promise<void>;
   nextRealtime(): Promise<unknown>;
-  legacyDictationKey(): boolean;
   messageDictation(): MessageDictation;
   openLocalPath(path: string): Promise<void>;
   revealLocalPath(path: string): Promise<void>;

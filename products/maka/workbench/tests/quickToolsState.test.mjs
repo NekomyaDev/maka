@@ -35,11 +35,6 @@ import {
   standaloneQuickTools,
 } from '../app/quick-tools-state.ts';
 import { migrateChoices } from '../../../../plugins/shared/quick-commands.ts';
-import {
-  hasLegacyLibraryItemUsage,
-  migrateUsage,
-  parseLibraryToolKinds,
-} from '../../../../plugins/shared/quick-results.ts';
 
 function makeManaged(overrides) {
   return {
@@ -118,7 +113,7 @@ test('migrateDisabledPlugins maps legacy quick-library notes to quick-notes-ui a
   assert.deepEqual(partial.value, [JSON.stringify(['symbols-ui'])]);
 });
 
-test('migrateChoices and migrateUsage rewrite legacy quick-library entry keys without clobbering new keys', () => {
+test('migrateChoices rewrites legacy quick-library entry keys without clobbering new keys', () => {
   const choices = migrateChoices({
     'quick-library-ui/tool/links': { alias: 'go', shortcut: 'alt+l' },
     'quick-library-ui/tool/snippets': { alias: 'old' },
@@ -138,56 +133,6 @@ test('migrateChoices and migrateUsage rewrite legacy quick-library entry keys wi
   });
   assert.equal(fromMidNotes.migrated, true);
   assert.deepEqual(fromMidNotes.value, { 'quick-notes-ui/tool/notes': { alias: 'n' } });
-
-  const usage = migrateUsage({
-    'quick-library-ui/tool/links': { uses: 3, lastUsed: 100 },
-    'quick-library-ui/tool/notes': { uses: 2, lastUsed: 90 },
-  });
-  assert.equal(usage.migrated, true);
-  assert.deepEqual(usage.value, {
-    'quick-library-ui/links/links': { uses: 3, lastUsed: 100 },
-    'quick-notes-ui/tool/notes': { uses: 2, lastUsed: 90 },
-  });
-  assert.equal(migrateUsage(usage.value).migrated, false);
-});
-
-test('migrateUsage rewrites remembered quick-library UUID keys by item kind and purges orphan legacy keys', () => {
-  const libraryKinds = parseLibraryToolKinds(
-    JSON.stringify([
-      { id: 'uuid-link', kind: 'link', name: 'Docs', value: 'https://example.com' },
-      { id: 'uuid-snip', kind: 'snippet', name: 'Sig', value: 'Regards' },
-      { id: 'uuid-note', kind: 'note', name: 'Todo', value: 'Check PR' },
-    ]),
-  );
-  const raw = {
-    'quick-library-ui/tool/uuid-link': { uses: 4, lastUsed: 100 },
-    'quick-library-ui/tool/uuid-snip': { uses: 2, lastUsed: 80 },
-    'quick-library-ui/snippets/uuid-snip': { uses: 1, lastUsed: 120 },
-    'quick-library-ui/tool/uuid-note': { uses: 5, lastUsed: 200 },
-    'quick-library-ui/notes/uuid-note-2': { uses: 3, lastUsed: 250 },
-    'quick-library-ui/tool/uuid-deleted': { uses: 9, lastUsed: 50 },
-    'calculator-ui/tool/calc': { uses: 3, lastUsed: 300 },
-  };
-  assert.equal(hasLegacyLibraryItemUsage(raw), true);
-
-  // Without library lookup (e.g. failed read), quick-library-ui/tool/<uuid> keys stay untouched,
-  // while unambiguous quick-library-ui/notes/<uuid> keys still migrate immediately.
-  const deferred = migrateUsage(raw, null);
-  assert.equal(deferred.migrated, true);
-  assert.equal(deferred.value['quick-notes-ui/tool/uuid-note-2']?.uses, 3);
-  assert.equal(deferred.value['quick-library-ui/tool/uuid-note']?.uses, 5);
-
-  const migrated = migrateUsage(raw, libraryKinds);
-  assert.equal(migrated.migrated, true);
-  assert.deepEqual(migrated.value, {
-    'quick-library-ui/links/uuid-link': { uses: 4, lastUsed: 100 },
-    'quick-library-ui/snippets/uuid-snip': { uses: 3, lastUsed: 120 },
-    'quick-notes-ui/tool/uuid-note': { uses: 5, lastUsed: 200 },
-    'quick-notes-ui/tool/uuid-note-2': { uses: 3, lastUsed: 250 },
-    'calculator-ui/tool/calc': { uses: 3, lastUsed: 300 },
-  });
-  assert.equal(hasLegacyLibraryItemUsage(migrated.value), false);
-  assert.equal(migrateUsage(migrated.value, libraryKinds).migrated, false);
 });
 
 test('resolveQuickToolPage matches <toolId>Settings for multi-tool plugins and falls back only for single-tool plugins', () => {
@@ -530,7 +475,7 @@ test('planLegacyDisabledMigration expands raw whole-group quick-library-ui to qu
   );
 });
 
-test('migrateChoices and migrateUsage upgrade legacy bot quick-launcher keys to baka in place', () => {
+test('migrateChoices upgrades legacy bot quick-launcher keys to baka in place', () => {
   const choices = migrateChoices({
     'quick-chat-ui/tool/bot': { shortcut: 'mod+shift+b', alias: 'bk' },
     'conversations-ui/quickConversations/bot': { alias: 'old' },
@@ -542,18 +487,6 @@ test('migrateChoices and migrateUsage upgrade legacy bot quick-launcher keys to 
     'maka.quick-chat/baka': { alias: 'cmd' },
   });
   assert.equal(migrateChoices(choices.value).migrated, false);
-
-  const usage = migrateUsage({
-    'quick-chat-ui/tool/bot': { uses: 3, lastUsed: 100 },
-    'conversations-ui/quickConversations/bot': { uses: 2, lastUsed: 200 },
-    'maka.quick-chat/bot': { uses: 1, lastUsed: 150 },
-  });
-  assert.equal(usage.migrated, true);
-  assert.deepEqual(usage.value, {
-    'quick-chat-ui/tool/baka': { uses: 5, lastUsed: 200 },
-    'maka.quick-chat/baka': { uses: 1, lastUsed: 150 },
-  });
-  assert.equal(migrateUsage(usage.value).migrated, false);
 });
 
 test('formatQuickToolSummary emits at most one core dimension in priority order and excludes shared-switch prose', () => {

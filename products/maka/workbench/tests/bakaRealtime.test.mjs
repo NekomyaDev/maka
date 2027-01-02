@@ -44,14 +44,11 @@ async function createDesktopRuntime({
     { id: 'com.apple.voice.compact.zh-CN.Tingting', name: 'Tingting', language: 'zh-CN' },
   ],
   startSession = true,
-  connections = [],
   realtimeConnections = [{ connectionId: 'local', name: 'MiniCPM' }],
-  createResult = { kind: 'committed', connection: { connectionId: 'migrated' } },
 } = {}) {
   const starts = [];
   const resolvedPayloads = [];
   const storedAtStart = [];
-  const imports = [];
   const saved = [];
   const toasts = [];
   const sentTexts = [];
@@ -136,46 +133,13 @@ async function createDesktopRuntime({
     },
     './host': {
       createHost: () => ({
-        query: async (endpoint, method, request) => {
-          if (endpoint === 'agent' && method === 'realtimeConnections') return realtimeConnections;
-          assert.equal(endpoint, 'settings');
-          if (method === 'connections')
-            return {
-              kind: 'ready',
-              revision: 4,
-              next: null,
-              defaultTarget: { connectionId: 'relay' },
-              connections: connections.map(({ id, provider, enabled = true }) => ({
-                enabled,
-                slug: id,
-                basis: { connectionId: id, revision: 1 },
-                provider: { packageId: 'maka.providers', name: provider },
-              })),
-            };
-          if (method === 'connection')
-            return {
-              kind: 'ready',
-              target: {
-                configuration: {
-                  baseUrl: connections.find((c) => c.id === request.connectionId).baseUrl,
-                },
-              },
-            };
-          assert.equal(method, 'credentialStatus');
-          return {
-            kind: 'status',
-            status: {
-              configured: connections.find((c) => c.id === request.locator.connectionId).configured,
-            },
-          };
-        },
-        settingsMutation: async (endpoint, method, input) => {
-          imports.push({ endpoint, method, input });
-          return { reply: createResult };
+        query: async (endpoint, method) => {
+          assert.equal(endpoint, 'agent');
+          assert.equal(method, 'realtimeConnections');
+          return realtimeConnections;
         },
       }),
     },
-    '../settingsReply': { settingsValue: (reply) => reply },
     '../quick-commands': quickCommands,
     './locale': {
       currentLocale: () => locale,
@@ -213,7 +177,6 @@ async function createDesktopRuntime({
     sentTexts,
     pushSnapshot,
     storedAtStart,
-    imports,
     saved,
     toasts,
     readStored: () => (currentStored === null ? null : JSON.parse(currentStored)),
@@ -292,31 +255,29 @@ test('a destination change during screen shutdown cancels the restart', async ()
   assert.equal(starts.length, 1);
 });
 
-test('quick typing shortcut defaults to mod+alt+shift+b and migrates legacy preferences in place', async () => {
+test('quick typing shortcut defaults to mod+alt+shift+b and fills missing typing in place', async () => {
   const fresh = await createDesktopRuntime({ startSession: false });
   assert.equal(fresh.live.preferences().typing, quickCommands.typingShortcut);
   assert.equal(fresh.saved.length, 0);
 
-  const legacy = JSON.stringify({
+  const withoutTyping = JSON.stringify({
     enabled: true,
-    backend: 'mini',
-    url: 'http://127.0.0.1:19095',
+    backend: 'minicpm',
     screen: false,
     hold: 'f6',
     call: 'cmd+shift+c',
   });
-  const upgraded = await createDesktopRuntime({ stored: legacy, startSession: false });
+  const upgraded = await createDesktopRuntime({ stored: withoutTyping, startSession: false });
   await new Promise(setImmediate);
   assert.equal(upgraded.live.ready(), true);
   assert.equal(upgraded.live.preferences().typing, quickCommands.typingShortcut);
   assert.equal(upgraded.readStored()?.typing, quickCommands.typingShortcut);
   assert.equal(upgraded.saved.length, 1);
 
-  const windowsLegacy = await createDesktopRuntime({
+  const windowsWithoutTyping = await createDesktopRuntime({
     stored: JSON.stringify({
       enabled: false,
-      backend: 'mini',
-      url: 'http://127.0.0.1:19095',
+      backend: 'minicpm',
       screen: false,
       hold: null,
       call: null,
@@ -325,8 +286,8 @@ test('quick typing shortcut defaults to mod+alt+shift+b and migrates legacy pref
     startSession: false,
   });
   await new Promise(setImmediate);
-  assert.equal(windowsLegacy.live.ready(), true);
-  assert.equal(windowsLegacy.live.preferences().typing, quickCommands.typingShortcut);
+  assert.equal(windowsWithoutTyping.live.ready(), true);
+  assert.equal(windowsWithoutTyping.live.preferences().typing, quickCommands.typingShortcut);
 });
 
 test('quick typing shortcut persists custom bindings, explicit clear, and rejects invalid stored values', async () => {
@@ -367,8 +328,7 @@ test('quick typing shortcut persists custom bindings, explicit clear, and reject
   const broken = await createDesktopRuntime({
     stored: JSON.stringify({
       enabled: false,
-      backend: 'mini',
-      url: 'http://127.0.0.1:19095',
+      backend: 'minicpm',
       screen: false,
       typing: 'cmd+q',
       hold: null,
@@ -592,55 +552,31 @@ test('desktop control follows the Baka session capability and explains each rest
   assert.equal(Object.hasOwn(saved.at(-1), 'desktop'), false);
 });
 
-test('legacy realtime destinations upgrade in place and only send a connection reference', async () => {
-  for (const [old, backend] of [
-    ['mini', 'minicpm'],
-    ['openai', 'openai_live'],
-    ['gemini', 'gemini_live'],
-  ]) {
+test('unrecognized retired backends fall back to unconfigured defaults without locking settings', async () => {
+  for (const backend of ['mini', 'openai', 'gemini']) {
     const stored = JSON.stringify({
       enabled: true,
-      backend: old,
-      url: old === 'mini' ? 'ws://localhost:9010/backend' : 'http://127.0.0.1:19095',
-      screen: false,
+      backend,
+      url: 'http://127.0.0.1:19095',
+      screen: true,
       hold: 'f6',
       call: null,
     });
-    const provider = old === 'openai' ? 'openai' : 'google';
-    const baseUrl =
-      old === 'openai'
-        ? 'https://api.openai.com/v1/'
-        : 'https://generativelanguage.googleapis.com/v1beta/';
-    const { starts, imports, readStored } = await createDesktopRuntime({
+    const { live, starts, saved, toasts } = await createDesktopRuntime({
       stored,
-      connections: [
-        {
-          id: 'relay',
-          provider: 'openai-compatible',
-          baseUrl: 'https://proxy.example/v1',
-          configured: true,
-        },
-        { id: 'custom', provider, baseUrl: 'https://other.example/v1', configured: true },
-        { id: 'disabled', provider, baseUrl, enabled: false, configured: true },
-        { id: 'missing', provider, baseUrl, configured: false },
-        { id: 'official', provider, baseUrl, configured: true },
-      ],
+      startSession: false,
     });
-    assert.equal(readStored().backend, backend);
-    assert.equal(readStored().hold, 'f6');
-    assert.equal('url' in readStored(), false);
-    assert.equal('url' in starts[0].config, false);
-    if (old === 'mini') {
-      assert.equal(
-        imports[0].input.connection.configuration.baseUrl,
-        'http://localhost:9010/backend',
-      );
-      assert.equal(starts[0].config.connectionId, 'migrated');
-    } else {
-      assert.equal(imports.length, 0);
-      assert.equal(readStored().connectionId, 'official');
-      assert.equal(starts[0].config.connectionId, 'official');
-    }
+    assert.equal(live.ready(), true);
+    assert.equal(live.error(), '');
+    assert.equal(toasts.length, 0);
+    assert.equal(saved.length, 0);
+    assert.equal(live.preferences().enabled, false);
+    assert.equal(live.preferences().backend, 'minicpm');
+    assert.equal(live.preferences().connectionId, undefined);
+
+    live.change({ enabled: true, connectionId: 'picked' });
+    live.start(true);
+    assert.equal(starts[0].config.connectionId, 'picked');
   }
 });
 
@@ -662,87 +598,6 @@ test('switching protocols clears the previous target and trims the new model ID'
       test: true,
     },
   );
-});
-
-test('legacy cloud calls without the original endpoint require a choice even after restart', async () => {
-  for (const backend of ['openai', 'gemini']) {
-    const stored = JSON.stringify({ enabled: true, backend, screen: true, hold: null, call: 'f6' });
-    const connections = [
-      {
-        id: 'relay',
-        provider: 'openai-compatible',
-        baseUrl: 'https://relay.example/v1',
-        configured: true,
-      },
-      {
-        id: 'custom',
-        provider: backend === 'openai' ? 'openai' : 'google',
-        baseUrl: 'https://proxy.example/v1',
-        configured: true,
-      },
-    ];
-    const runtime = await createDesktopRuntime({ stored, connections });
-    assert.equal(runtime.readStored().connectionId, null);
-    assert.equal(runtime.starts.length, 0);
-    const reload = await createDesktopRuntime({
-      stored: JSON.stringify(runtime.readStored()),
-      connections,
-    });
-    assert.equal(reload.starts.length, 0);
-    assert.equal(reload.live.error(), 'Choose a model connection');
-    reload.live.change({ connectionId: 'custom' });
-    reload.live.start(true);
-    assert.equal(reload.starts[0].config.connectionId, 'custom');
-  }
-});
-
-test('MiniCPM migration reuses the normalized saved URL', async () => {
-  const stored = JSON.stringify({
-    enabled: true,
-    backend: 'mini',
-    url: 'ws://127.0.0.1:19095',
-    screen: true,
-    hold: null,
-    call: null,
-  });
-  const { imports, starts, readStored } = await createDesktopRuntime({
-    stored,
-    connections: [{ id: 'existing', provider: 'modelbest', baseUrl: 'http://127.0.0.1:19095/' }],
-  });
-  assert.equal(imports.length, 0);
-  assert.equal(readStored().connectionId, 'existing');
-  assert.equal(starts[0].config.connectionId, 'existing');
-});
-
-test('MiniCPM import errors leave settings editable and cannot start an unrelated connection', async () => {
-  for (const [url, kind] of [
-    ['http://localhost:19095', 'revision_conflict'],
-    ['https://gateway.test/?token=private', 'rejected'],
-  ]) {
-    const stored = JSON.stringify({
-      enabled: true,
-      backend: 'mini',
-      url,
-      screen: true,
-      hold: 'f6',
-      call: null,
-    });
-    const { live, starts, readStored } = await createDesktopRuntime({
-      stored,
-      startSession: false,
-      createResult: { kind },
-    });
-    assert.equal(live.ready(), true);
-    assert.match(live.error(), new RegExp(kind));
-    assert.equal(live.preferences().hold, 'f6');
-    assert.equal(live.preferences().backend, 'minicpm');
-    assert.equal(readStored().connectionId, null);
-    live.start(true);
-    assert.equal(starts.length, 0);
-    live.change({ connectionId: 'fixed' });
-    live.start(true);
-    assert.equal(starts[0].config.connectionId, 'fixed');
-  }
 });
 
 test('the only realtime connection stays bound across deletion, restart and hotkey start', async () => {

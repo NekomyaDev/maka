@@ -18,24 +18,13 @@
  */
 
 import {
-  MODAL_RADIUS,
-  MODAL_TERMINAL_RADIUS,
-  PILL,
-  compositeSurfaceState,
-  darkBackground,
-  layeredColor,
   lookRadius,
   presetLooks,
-  resolveStateLayers,
   resolveTheme,
   resolveCornerRadius,
   type CornerRadiusRole,
   type ResolvedTheme,
   type SemanticPalette,
-  type StateOverlay,
-  type SurfaceHierarchy,
-  type SurfaceLevel,
-  type SurfaceRecipe,
   type ThemeEnvironment,
 } from '../tokens/index.ts';
 
@@ -96,7 +85,7 @@ export interface UiRuntimeTheme {
   radius(n: number): number;
   lineWidth(): number;
   /** Reactive accessor returning the full `ResolvedTheme` snapshot from the host UI root. */
-  resolved?(): ResolvedTheme;
+  resolved(): ResolvedTheme;
 }
 
 export interface UiRuntimeToastAction {
@@ -406,118 +395,31 @@ export function createUiThemeAdapter(resolved: () => ResolvedTheme): UiRuntimeTh
   };
 }
 
-function rebuildLegacySurface(
-  baseSurface: SurfaceRecipe,
-  background: string,
-  colors: SemanticPalette,
-  borderWidth: number,
-  highContrast: boolean,
-  terminal: boolean,
-): SurfaceRecipe {
-  const isCanvas = baseSurface.level === 'canvas';
-  const surfaceDark = darkBackground(background);
-  const foregrounds = isCanvas
-    ? {
-        text: colors.sidebarText,
-        secondary: colors.sidebarSecondary,
-        muted: colors.sidebarMuted,
-        accentText: colors.sidebarAccentText,
-      }
-    : {
-        text: colors.text,
-        secondary: colors.secondary,
-        muted: colors.muted,
-        accentText: colors.accentText,
-      };
-  const border =
-    baseSurface.level === 'group' || baseSurface.level === 'sheet' || baseSurface.level === 'inline'
-      ? colors.lineSoft
-      : colors.line;
-
-  const stateColor = (state: StateOverlay): string => {
-    if (terminal) return state === 'press' ? colors.pressed : colors.raised;
-    return compositeSurfaceState(background, foregrounds.text, state, surfaceDark, highContrast);
-  };
-  const filledColor = (state: 'hover' | 'press'): string => {
-    if (terminal) return state === 'press' ? colors.pressed : colors.raised;
-    return layeredColor(background, foregrounds.text, state, surfaceDark, highContrast);
-  };
-
-  return {
-    ...baseSurface,
-    background,
-    border,
-    borderWidth,
-    foregrounds,
-    states: {
-      rest: background,
-      quiet: stateColor('quiet'),
-      hover: stateColor('hover'),
-      selected: stateColor('selected'),
-      press: stateColor('press'),
-    },
-    filledStates: {
-      rest: background,
-      hover: filledColor('hover'),
-      press: filledColor('press'),
-    },
-  };
-}
-
-/**
- * Resolves a full `ResolvedTheme` from any `UiRuntimeTheme`, supporting both modern UI roots
- * that expose `theme.resolved()` and legacy hosts that only provide `isDark/colors/radius/lineWidth`.
- */
-const LEGACY_RADIUS_RESOLVERS = new WeakMap<ResolvedTheme, (n: number) => number>();
-
-/**
- * Resolves a corner radius for `role`, honoring a legacy `UiTheme.radius()` callback directly
- * when the theme was synthesized from a legacy host without `resolved()`.
- */
+/** Resolves a corner radius for `role` from the active Look. */
 export function resolveThemeCornerRadius(theme: ResolvedTheme, role: CornerRadiusRole): number {
-  const legacyRadius = LEGACY_RADIUS_RESOLVERS.get(theme);
-  if (!legacyRadius) {
-    return resolveCornerRadius(theme.look, role);
-  }
-  switch (role.kind) {
-    case 'control':
-      return theme.geometry.controlRadius;
-    case 'tooltip':
-      return legacyRadius(6);
-    case 'row':
-      return legacyRadius(8);
-    case 'group':
-    case 'sheet':
-    case 'floating':
-      return legacyRadius(12);
-    case 'modal':
-      return role.terminal ? MODAL_TERMINAL_RADIUS : theme.geometry.modalRadius;
-    case 'composer':
-      return legacyRadius(18);
-    case 'concentric':
-    case 'outerConcentric':
-    case 'capsule':
-      return resolveCornerRadius(theme.look, role);
-  }
+  return resolveCornerRadius(theme.look, role);
 }
 
-/** Scales an explicit nominal radius through either the legacy host's `radius()` or the active Look. */
+/** Scales an explicit nominal radius through the active Look. */
 export function resolveThemeNominalRadius(theme: ResolvedTheme, nominal: number): number {
   if (theme.terminal) return 0;
-  const legacyRadius = LEGACY_RADIUS_RESOLVERS.get(theme);
-  return legacyRadius ? legacyRadius(nominal) : lookRadius(theme.look, nominal);
+  return lookRadius(theme.look, nominal);
 }
 
+/**
+ * Resolves a full `ResolvedTheme` from `theme.resolved()`, falling back to the default
+ * preset theme when no UI runtime theme is mounted.
+ */
 export function resolveThemeFromUiTheme(
   theme: UiRuntimeTheme | null | undefined,
   environment?: Partial<ThemeEnvironment>,
   accessibility?: { highContrast?: boolean; reducedMotion?: boolean; uiScale?: number },
 ): ResolvedTheme {
-  if (theme?.resolved) {
+  if (theme) {
     return theme.resolved();
   }
-  const dark = theme ? theme.isDark() : (environment?.systemColorScheme ?? 'light') === 'dark';
-  const base = resolveTheme({
+  const dark = (environment?.systemColorScheme ?? 'light') === 'dark';
+  return resolveTheme({
     look: presetLooks.default,
     environment: {
       systemColorScheme: dark ? 'dark' : 'light',
@@ -527,126 +429,4 @@ export function resolveThemeFromUiTheme(
     },
     accessibility,
   });
-  if (!theme) return base;
-  const c = theme.colors;
-  const lineWidth = theme.lineWidth();
-  const controlRadius = base.terminal ? 8 : theme.radius(PILL);
-  const modalRadius = base.terminal ? MODAL_TERMINAL_RADIUS : theme.radius(MODAL_RADIUS);
-
-  const mergedColors: SemanticPalette = {
-    ...base.colors,
-    background: c.background,
-    surface: c.surface,
-    raised: c.raised,
-    text: c.text,
-    secondary: c.secondary,
-    muted: c.muted,
-    accent: c.accent,
-    accentHover: c.accentHover,
-    accentText: c.accentText,
-    onAccent: c.onAccent,
-    action: c.action,
-    actionHover: c.actionHover,
-    onAction: c.onAction,
-    brand: c.brand,
-    warning: c.warning,
-    danger: c.danger,
-    line: c.line,
-    lineSoft: c.lineSoft,
-    pressed: c.pressed,
-    sidebar: c.sidebar,
-    success: c.success,
-    added: c.added,
-    removed: c.removed,
-    scrim: c.scrim,
-    shadow: c.shadow,
-  };
-
-  const legacyBackgrounds: Record<SurfaceLevel, string> = {
-    canvas: c.chrome || c.sidebar,
-    panel: c.panel || c.background,
-    group: c.card || c.surface,
-    sheet: c.sheet || c.surface,
-    inline: c.cardRaised || c.raised,
-    floating: c.floating || c.surface,
-    modal: c.floating || c.sheet || c.surface,
-  };
-
-  const surfaces: SurfaceHierarchy = {
-    canvas: rebuildLegacySurface(
-      base.surfaces.canvas,
-      legacyBackgrounds.canvas,
-      mergedColors,
-      lineWidth,
-      base.highContrast,
-      base.terminal,
-    ),
-    panel: rebuildLegacySurface(
-      base.surfaces.panel,
-      legacyBackgrounds.panel,
-      mergedColors,
-      lineWidth,
-      base.highContrast,
-      base.terminal,
-    ),
-    group: rebuildLegacySurface(
-      base.surfaces.group,
-      legacyBackgrounds.group,
-      mergedColors,
-      lineWidth,
-      base.highContrast,
-      base.terminal,
-    ),
-    sheet: rebuildLegacySurface(
-      base.surfaces.sheet,
-      legacyBackgrounds.sheet,
-      mergedColors,
-      lineWidth,
-      base.highContrast,
-      base.terminal,
-    ),
-    inline: rebuildLegacySurface(
-      base.surfaces.inline,
-      legacyBackgrounds.inline,
-      mergedColors,
-      lineWidth,
-      base.highContrast,
-      base.terminal,
-    ),
-    floating: rebuildLegacySurface(
-      base.surfaces.floating,
-      legacyBackgrounds.floating,
-      mergedColors,
-      lineWidth,
-      base.highContrast,
-      base.terminal,
-    ),
-    modal: rebuildLegacySurface(
-      base.surfaces.modal,
-      legacyBackgrounds.modal,
-      mergedColors,
-      lineWidth,
-      base.highContrast,
-      base.terminal,
-    ),
-  };
-
-  const resolved: ResolvedTheme = {
-    ...base,
-    dark,
-    appearance: dark ? 'dark' : 'light',
-    colors: mergedColors,
-    surfaces,
-    states: resolveStateLayers(mergedColors, dark, base.highContrast, base.terminal),
-    geometry: {
-      ...base.geometry,
-      controlRadius,
-      modalRadius,
-      lineWidth,
-    },
-  };
-  if (!base.terminal) {
-    LEGACY_RADIUS_RESOLVERS.set(resolved, (n: number) => theme.radius(n));
-  }
-  return resolved;
 }

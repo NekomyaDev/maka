@@ -5478,7 +5478,6 @@
   "Use tools": "ツールの使用",
   "Manage connections": "接続を管理",
   "Not tested": "未テスト",
-  "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "MiniCPM の接続を読み込めませんでした（{reason}）。設定で接続を選択してください。",
   "Live interaction": "リアルタイム対話",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · OpenAI Realtime 互換サーバー",
   "Test connection and microphone": "接続とマイクをテスト",

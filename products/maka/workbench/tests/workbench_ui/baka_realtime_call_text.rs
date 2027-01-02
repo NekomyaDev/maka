@@ -148,10 +148,6 @@ impl BakaRealtimeCallTextHost {
         "granted".into()
     }
 
-    pub fn legacy_dictation_key(&self) -> bool {
-        false
-    }
-
     pub fn message_dictation(&self) -> Instance<MockMessageDictation> {
         Instance::new(MockMessageDictation {
             state: self.state.clone(),

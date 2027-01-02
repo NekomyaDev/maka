@@ -27,7 +27,7 @@ import { ChatSheet } from './ChatSheet';
 
 export function DropHighlight(props: { top: number; bottom: number }) {
   const opacity = createAnimatedValue(reduceMotion() ? 1 : 0);
-  if (!reduceMotion()) void opacity.timing(1, { duration: motion.fast, easing: 'easeOut' });
+  if (!reduceMotion()) void opacity.timing(1, { duration: motion.indicatorIn, easing: 'easeOut' });
   return (
     <View
       accessible={false}

@@ -406,7 +406,7 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
   });
   const fade = reduceMotion()
     ? undefined
-    : createMotion({ enter: 'fadeIn', duration: motion.fast });
+    : createMotion({ enter: 'fadeIn', duration: motion.indicatorIn });
   const rowHeight = () =>
     Math.max(
       44,

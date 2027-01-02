@@ -35,7 +35,6 @@ fn main() {
             "AppKit",
             "Carbon",
             "CoreFoundation",
-            "Security",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

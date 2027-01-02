@@ -62,7 +62,6 @@ use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
 #[cfg(any(target_os = "macos", windows, test))]
 use std::time::SystemTime;
 #[cfg(any(target_os = "macos", windows, test))]
@@ -85,28 +84,25 @@ fn try_send_pcm_chunk(tx: &mpsc::Sender<Vec<i16>>, dropped: &AtomicBool, chunk: 
 }
 
 #[cfg(target_os = "macos")]
-type Key = Result<String, String>;
+type PrepareResult = Result<(), String>;
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn maka_has_dictation_key() -> bool;
     fn maka_dictation_prepare(
-        model_connection: bool,
         quick_launcher: bool,
         context: *mut c_void,
-        done: extern "C" fn(*mut c_void, *const c_char, *const c_char),
+        done: extern "C" fn(*mut c_void, *const c_char),
     );
 }
 
 #[cfg(target_os = "macos")]
-extern "C" fn captured(context: *mut c_void, key: *const c_char, error: *const c_char) {
-    // SAFETY: preparation calls back exactly once with either a borrowed error or a key.
+extern "C" fn captured(context: *mut c_void, error: *const c_char) {
+    // SAFETY: preparation calls back exactly once with either a borrowed error or NULL.
     unsafe {
-        let sender = Box::from_raw(context.cast::<oneshot::Sender<Key>>());
-        let string = |p| CStr::from_ptr(p).to_string_lossy().into_owned();
+        let sender = Box::from_raw(context.cast::<oneshot::Sender<PrepareResult>>());
         let _ = sender.send(if !error.is_null() {
-            Err(string(error))
+            Err(CStr::from_ptr(error).to_string_lossy().into_owned())
         } else {
-            Ok(string(key))
+            Ok(())
         });
     }
 }
@@ -777,17 +773,6 @@ struct StreamingSessionBridge {
     dropped_pcm: Arc<AtomicBool>,
 }
 
-pub(super) fn legacy_key() -> bool {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        maka_has_dictation_key()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
-
 fn cancel_recording(
     recorded: &AtomicBool,
     cancelled: &CancellationToken,
@@ -820,7 +805,7 @@ pub struct MessageDictation {
     stream_cancel: Arc<Mutex<Option<VoiceCancellationHandle>>>,
     directory: Mutex<Option<Arc<tempfile::TempDir>>>,
     capture: Mutex<Option<Recording>>,
-    key: OnceLock<String>,
+    started: OnceLock<()>,
     recorded: Arc<AtomicBool>,
     cancelled: CancellationToken,
 }
@@ -836,7 +821,7 @@ impl MessageDictation {
             stream_cancel: Arc::new(Mutex::new(None)),
             directory: Mutex::new(Some(Arc::new(directory))),
             capture: Mutex::new(None),
-            key: OnceLock::new(),
+            started: OnceLock::new(),
             recorded: Arc::new(AtomicBool::new(false)),
             cancelled: CancellationToken::new(),
         })
@@ -868,14 +853,11 @@ impl MessageDictation {
             }
             let device = nsh_core::storage::Storage::get_item(&format!("{prefix}microphone"))
                 .unwrap_or_default();
-            #[cfg(windows)]
-            if connection.is_none() {
+            let Some(connection) = connection else {
                 return Err("dictation.error.model_connection_required".into());
-            }
-            #[cfg(target_os = "macos")]
-            let model_connection = connection.is_some();
-            let local_native = parse_local_native_request(connection.as_ref());
-            if let Some(connection) = connection {
+            };
+            let local_native = parse_local_native_request(Some(&connection));
+            {
                 let (owner, source) = this.with(|r| (r.owner.clone(), r.source.clone()));
                 let client =
                     execute(owner.clone(), async move { source.resolve(&owner).await }).await?;
@@ -975,24 +957,20 @@ impl MessageDictation {
                     )
                 });
                 #[cfg(target_os = "macos")]
-                let key = {
-                    let (tx, rx) = oneshot::channel::<Key>();
+                {
+                    let (tx, rx) = oneshot::channel::<PrepareResult>();
                     // SAFETY: preparation owns the sender through the permission decision.
                     unsafe {
                         maka_dictation_prepare(
-                            model_connection,
                             quick_launcher.unwrap_or(false),
                             Box::into_raw(Box::new(tx)).cast(),
                             captured,
                         );
                     }
-                    rx.await.map_err(|e| e.to_string())??
-                };
+                    rx.await.map_err(|e| e.to_string())??;
+                }
                 #[cfg(windows)]
-                let key = {
-                    let _ = quick_launcher;
-                    String::from("model")
-                };
+                let _ = quick_launcher;
                 if cancelled.is_cancelled() {
                     return Ok(false);
                 }
@@ -1020,8 +998,8 @@ impl MessageDictation {
                     if r.cancelled.is_cancelled() {
                         return Ok(false);
                     }
-                    r.key
-                        .set(key)
+                    r.started
+                        .set(())
                         .map_err(|_| "Already recording".to_string())?;
                     *capture = Some(input);
                     Ok(true)
@@ -1108,12 +1086,12 @@ impl MessageDictation {
     }
 
     pub async fn finish(this: Instance<Self>) -> Result<String, String> {
-        let (owner, directory, key, model, streaming, recorded, cancelled, capture) =
-            this.with(|r| {
+        let (owner, directory, started, model, streaming, recorded, cancelled, capture) = this
+            .with(|r| {
                 (
                     r.owner.clone(),
                     r.directory.lock().unwrap().clone(),
-                    r.key.get().cloned(),
+                    r.started.get().copied(),
                     r.model.get().cloned(),
                     r.streaming.get().cloned(),
                     r.recorded.clone(),
@@ -1121,7 +1099,8 @@ impl MessageDictation {
                     r.capture.lock().unwrap().take(),
                 )
             });
-        let key = key.ok_or("Recording has not started")?;
+        let () = started.ok_or("Recording has not started")?;
+        let (client, connection) = model.ok_or("Recording has not started")?;
         execute(owner, async move {
             let directory = directory.ok_or("Dictation cancelled")?;
             let wav_path = directory.path().join("speech.wav");
@@ -1148,75 +1127,68 @@ impl MessageDictation {
             #[cfg(any(target_os = "macos", windows))]
             let cancelled_for_batch = cancelled.clone();
             let transcribe_wav = |wav: Vec<u8>| async move {
-                if let Some((client, connection)) = model {
-                    #[cfg(any(target_os = "macos", windows))]
-                    if let Some(local_req) = parse_local_native_request(Some(&connection)) {
-                        let is_qwen3 = LocalAsrRegistry::builtin()
-                            .get(&local_req.model_id)
-                            .is_some_and(|desc| desc.backend == LocalAsrBackendKind::CandleQwen3);
-                        if is_qwen3 {
-                            return transcribe_local_qwen3_wav_in_process(
-                                &local_req,
-                                wav,
-                                cancelled_for_batch,
-                                resolve_cached_local_engine,
-                            )
-                            .await;
-                        }
-                        evict_cache_if_not_and_wait(
-                            local_engine_cache(),
-                            Some(&local_req.model_id),
+                #[cfg(any(target_os = "macos", windows))]
+                if let Some(local_req) = parse_local_native_request(Some(&connection)) {
+                    let is_qwen3 = LocalAsrRegistry::builtin()
+                        .get(&local_req.model_id)
+                        .is_some_and(|desc| desc.backend == LocalAsrBackendKind::CandleQwen3);
+                    if is_qwen3 {
+                        return transcribe_local_qwen3_wav_in_process(
+                            &local_req,
+                            wav,
+                            cancelled_for_batch,
+                            resolve_cached_local_engine,
                         )
                         .await;
-                    } else {
-                        evict_cache_if_not_and_wait(local_engine_cache(), None).await;
                     }
-                    let payload = tokio::task::spawn_blocking(move || {
-                        let encoded = STANDARD.encode(wav);
-                        if connection
-                            .get("localNative")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true)
-                        {
-                            let mut obj = serde_json::json!({
-                                "localNative": true,
-                                "audio": encoded,
-                            });
-                            if let Some(model_id) = connection
-                                .get("modelId")
-                                .and_then(serde_json::Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                            {
-                                obj["model"] = serde_json::Value::String(model_id.to_owned());
-                            }
-                            if let Some(language) = connection
-                                .get("language")
-                                .and_then(serde_json::Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                            {
-                                obj["language"] = serde_json::Value::String(language.to_owned());
-                            }
-                            obj
-                        } else {
-                            serde_json::json!({
-                                "connection": connection,
-                                "audio": encoded,
-                            })
-                        }
-                    })
-                    .await
-                    .map_err(|err| format!("Dictation payload encoding failed: {err}"))?;
-                    let result = client
-                        .query("settings", "transcribeDictation", payload)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    result
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| "Missing transcript".into())
+                    evict_cache_if_not_and_wait(local_engine_cache(), Some(&local_req.model_id))
+                        .await;
                 } else {
-                    transcribe(wav, &key).await
+                    evict_cache_if_not_and_wait(local_engine_cache(), None).await;
                 }
+                let payload = tokio::task::spawn_blocking(move || {
+                    let encoded = STANDARD.encode(wav);
+                    if connection
+                        .get("localNative")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        let mut obj = serde_json::json!({
+                            "localNative": true,
+                            "audio": encoded,
+                        });
+                        if let Some(model_id) = connection
+                            .get("modelId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            obj["model"] = serde_json::Value::String(model_id.to_owned());
+                        }
+                        if let Some(language) = connection
+                            .get("language")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            obj["language"] = serde_json::Value::String(language.to_owned());
+                        }
+                        obj
+                    } else {
+                        serde_json::json!({
+                            "connection": connection,
+                            "audio": encoded,
+                        })
+                    }
+                })
+                .await
+                .map_err(|err| format!("Dictation payload encoding failed: {err}"))?;
+                let result = client
+                    .query("settings", "transcribeDictation", payload)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                result
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Missing transcript".into())
             };
 
             let batch = || async {
@@ -1292,39 +1264,6 @@ impl MessageDictation {
     }
 }
 
-async fn transcribe(wav: Vec<u8>, key: &str) -> Result<String, String> {
-    use reqwest::{
-        Client,
-        multipart::{Form, Part},
-        redirect::Policy,
-    };
-    let file = Part::bytes(wav)
-        .file_name("speech.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| e.to_string())?;
-    let response = Client::builder()
-        .timeout(Duration::from_secs(90))
-        .redirect(Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?
-        .post("https://api.deepseek.com/v1/tools/asr")
-        .bearer_auth(key)
-        .multipart(Form::new().part("file", file))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
-    #[derive(serde::Deserialize)]
-    struct Transcript {
-        text: String,
-    }
-    let result: Transcript =
-        serde_json::from_slice(&response.bytes().await.map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    Ok(result.text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,6 +1276,7 @@ mod tests {
         streaming::UtteranceRangeMs,
     };
     use std::collections::VecDeque;
+    use std::time::Duration;
 
     struct ScriptedBackend {
         config: WhisperModelConfig,

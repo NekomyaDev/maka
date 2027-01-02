@@ -95,10 +95,6 @@ export const motion = {
   confirmation: 800,
   connectionPulse: 1400,
   avatarPulse: 1600,
-
-  // Legacy iOS aliases kept for existing screen animations.
-  fast: 150,
   normal: 220,
-  skeletonPulse: 2000,
   spring: { stiffness: 380, damping: 32 },
 } as const;

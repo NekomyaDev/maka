@@ -77,12 +77,6 @@ export type ComposerCapabilityHintKey = ComposerCapabilityHint['messageKey'];
 export type ComposerCapabilityHintTranslator = (key: ComposerCapabilityHintKey) => string;
 
 const VALID_HINT_IDS = new Set<string>(COMPOSER_CAPABILITY_HINTS.map((hint) => hint.id));
-const LEGACY_HINT_IDS: Readonly<Record<string, string>> = {
-  'makabot.channels': 'makabaka.channels',
-  'makabot.schedule': 'makabaka.schedule',
-  'makabot.quickTools': 'makabaka.quickTools',
-  'makabot.notes': 'makabaka.notes',
-};
 
 export function isCapabilityHintSource(sourceTurnId: string): boolean {
   return sourceTurnId.startsWith(COMPOSER_HINT_SOURCE_PREFIX);
@@ -112,27 +106,22 @@ function stableHash(input: string): number {
   return hash >>> 0;
 }
 
-function parseRetiredIds(raw: string | null): { ids: string[]; migrated: boolean } {
-  if (raw === null) return { ids: [], migrated: false };
+function parseRetiredIds(raw: string | null): string[] {
+  if (raw === null) return [];
   let parsed: { dismissed?: unknown } | null;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return { ids: [], migrated: false };
+    return [];
   }
-  if (!Array.isArray(parsed?.dismissed)) return { ids: [], migrated: false };
+  if (!Array.isArray(parsed?.dismissed)) return [];
   const seen = new Set<string>();
-  let migrated = false;
   for (const entry of parsed.dismissed) {
-    if (typeof entry !== 'string') continue;
-    if (Object.hasOwn(LEGACY_HINT_IDS, entry)) {
-      seen.add(LEGACY_HINT_IDS[entry]!);
-      migrated = true;
-    } else if (VALID_HINT_IDS.has(entry)) {
+    if (typeof entry === 'string' && VALID_HINT_IDS.has(entry)) {
       seen.add(entry);
     }
   }
-  return { ids: [...seen], migrated };
+  return [...seen];
 }
 
 export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
@@ -161,9 +150,9 @@ export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
     loadTask = storage
       .getItem(COMPOSER_HINTS_STORAGE_KEY)
       .then(async (raw) => {
-        const { ids, migrated } = parseRetiredIds(raw);
+        const ids = parseRetiredIds(raw);
         for (const id of ids) retiredIds.add(id);
-        if (migrated || pending.size) {
+        if (pending.size) {
           await save(ids).catch((reason) => {
             console.warn('Composer capability hints storage write failed:', reason);
           });
@@ -186,7 +175,7 @@ export function createCapabilityHintStore(storage?: CapabilityHintStorage) {
       .then(async () => {
         await ensureLoaded();
         if (!pending.size) return;
-        const { ids } = parseRetiredIds(await storage.getItem(COMPOSER_HINTS_STORAGE_KEY));
+        const ids = parseRetiredIds(await storage.getItem(COMPOSER_HINTS_STORAGE_KEY));
         await save(ids);
       })
       .catch((reason) => {

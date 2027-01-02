@@ -5478,7 +5478,6 @@
   "Use tools": "도구 사용",
   "Manage connections": "연결 관리",
   "Not tested": "테스트 전",
-  "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "MiniCPM 연결을 가져오지 못했습니다({reason}). 설정에서 연결을 선택하세요.",
   "Live interaction": "실시간 대화",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · OpenAI Realtime 호환 서버",
   "Test connection and microphone": "연결 및 마이크 테스트",

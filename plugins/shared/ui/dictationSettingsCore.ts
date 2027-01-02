@@ -110,12 +110,10 @@ export type DictationSignal<T> = {
 export type DictationStorage = {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
-  removeItem(key: string): Promise<void>;
 };
 
 export type DictationPreferencesHost = {
   dictationStoragePrefix(): string;
-  legacyDictationKey(): boolean;
   query(
     endpoint: 'settings',
     method: 'dictationStatus',
@@ -646,86 +644,18 @@ export function nextBaselineAfterLocalDiscreteCommit(args: {
 }
 
 /**
- * Overlays a legacy per-device `connection` preference during the upgrade
- * transition before a Host `policy.target` has been recorded.
- *
- * - Once `status.policy.target` is non-null, Host policy is the sole authority.
- * - While `status.policy.target` is null and a legacy connection ID is present,
- *   that choice takes precedence over the Host's single-runnable default and
- *   fails closed if the connection is blocked or missing.
- */
-export function applyLegacyConnectionFallback(
-  status: DictationStatus,
-  legacyConnection?: string | null,
-): DictationStatus {
-  if (status.policy.target !== null && status.policy.target !== undefined) {
-    return status;
-  }
-  const legacyId = normalizeOptionalText(legacyConnection);
-  if (!legacyId) {
-    return status;
-  }
-  if (legacyId === 'legacy') {
-    return {
-      ...status,
-      resolved: null,
-    };
-  }
-  const match = status.choices.find((choice) => choice.basis.connectionId === legacyId);
-  if (match) {
-    return {
-      ...status,
-      resolved: {
-        connectionId: match.basis.connectionId,
-        name: match.name,
-        providerName: match.providerName,
-        basis: match.basis,
-        protocol: match.defaultProtocol,
-        model: match.defaultProtocol === 'deepseek_tools_asr' ? null : match.defaultModel,
-        audioDestination: match.audioDestination,
-        endpointHost: match.endpointHost,
-        ready: match.ready,
-        blockedReason: match.ready ? null : (match.blockedReason ?? 'connection_not_eligible'),
-      },
-    };
-  }
-  return {
-    ...status,
-    resolved: {
-      connectionId: legacyId,
-      name: null,
-      providerName: null,
-      basis: null,
-      protocol: 'deepseek_tools_asr',
-      model: null,
-      audioDestination: null,
-      endpointHost: null,
-      ready: false,
-      blockedReason: 'connection_missing',
-    },
-  };
-}
-
-/**
  * Authoritative fail-closed recording decision derived from backend
- * settings.dictationStatus, carrying forward any unmigrated legacy device
- * connection preference strictly fail-closed until Host policy records a target.
+ * settings.dictationStatus.
  */
 export type RecordingResolution =
   | { kind: 'ready'; basis: DictationChoice['basis'] }
   | { kind: 'local_native'; modelId: string }
-  | { kind: 'legacy' }
   | { kind: 'blocked'; messageKey: DictationBlockedMessageKey }
   | { kind: 'unconfigured' };
 
-export function resolveRecordingTarget(
-  status: DictationStatus,
-  hasLegacyEnvKey: boolean,
-  legacyConnection?: string | null,
-): RecordingResolution {
-  const effective = applyLegacyConnectionFallback(status, legacyConnection);
-  if (effective.policy.target?.kind === 'local_native') {
-    const local = effective.localNative;
+export function resolveRecordingTarget(status: DictationStatus): RecordingResolution {
+  if (status.policy.target?.kind === 'local_native') {
+    const local = status.localNative;
     if (local?.ready) {
       return {
         kind: 'local_native',
@@ -739,20 +669,7 @@ export function resolveRecordingTarget(
         'Download the local voice model below to use on-device dictation.',
     };
   }
-  const legacyId = normalizeOptionalText(legacyConnection);
-  if (
-    (effective.policy.target === null || effective.policy.target === undefined) &&
-    legacyId === 'legacy'
-  ) {
-    if (hasLegacyEnvKey) {
-      return { kind: 'legacy' };
-    }
-    return {
-      kind: 'blocked',
-      messageKey: 'The selected transcription connection is unavailable.',
-    };
-  }
-  const resolved = effective.resolved;
+  const resolved = status.resolved;
   if (resolved) {
     if (resolved.ready && resolved.basis) {
       return { kind: 'ready', basis: resolved.basis };
@@ -764,9 +681,6 @@ export function resolveRecordingTarget(
         'The selected transcription connection is unavailable.',
     };
   }
-  if (!effective.policy.target && effective.choices.length === 0 && hasLegacyEnvKey) {
-    return { kind: 'legacy' };
-  }
   return { kind: 'unconfigured' };
 }
 
@@ -776,8 +690,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   const listenOnOpen = signal(true);
   const holdToDictate = signal(false);
   const microphone = signal('');
-  const legacyConnection = signal('');
-  const rawStatus = signal<DictationStatus | null>(null);
+  const status = signal<DictationStatus | null>(null);
   const loading = signal(false);
   const busy = signal(false);
   const error = signal('');
@@ -811,9 +724,9 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   };
 
   const syncRevision = (nextRevision: number) => {
-    const current = rawStatus();
+    const current = status();
     if (current && nextRevision > current.revision) {
-      rawStatus.set({ ...current, revision: nextRevision });
+      status.set({ ...current, revision: nextRevision });
     }
   };
 
@@ -824,30 +737,13 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       storage.getItem(prefix() + 'enabled').then((v) => enabled.set(v === 'true')),
       storage.getItem(prefix() + 'holdToDictate').then((v) => holdToDictate.set(v === 'true')),
       storage.getItem(prefix() + 'microphone').then((v) => microphone.set(v ?? '')),
-      storage
-        .getItem(prefix() + 'connection')
-        .then((v) => legacyConnection.set(normalizeOptionalText(v) ?? '')),
     ])
       .then(() => {})
       .catch((e) => setError(String(e), 'load')));
 
-  const retireLegacyConnection = () => {
-    if (!legacyConnection()) return;
-    legacyConnection.set('');
-    void storage.removeItem(prefix() + 'connection').catch(() => {});
-  };
-
   const applyHostStatus = (raw: DictationStatus): DictationStatus => {
-    if (raw.policy.target !== null && raw.policy.target !== undefined) {
-      retireLegacyConnection();
-    }
-    rawStatus.set(raw);
-    return applyLegacyConnectionFallback(raw, legacyConnection());
-  };
-
-  const status = (): DictationStatus | null => {
-    const raw = rawStatus();
-    return raw ? applyLegacyConnectionFallback(raw, legacyConnection()) : null;
+    status.set(raw);
+    return raw;
   };
 
   const fetchStatus = async (): Promise<DictationStatus> =>
@@ -869,7 +765,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
           clearError();
           return effective;
         }
-        return applyLegacyConnectionFallback(next, legacyConnection());
+        return next;
       } catch (reason) {
         if (run === generation) setError(String(reason), 'load');
         throw reason;
@@ -893,10 +789,6 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     })) as { reply: unknown };
     const response = extractMutationValue(reply);
     if (response.kind === 'committed') {
-      if (value.target !== null && value.target !== undefined) {
-        // Retire legacy per-device connection key only AFTER Host policy records an explicit target.
-        retireLegacyConnection();
-      }
       notifyCommittedRevision(response.revision);
     }
     return response;
@@ -934,7 +826,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     busy.set(true);
     try {
       await initialize();
-      let latest = rawStatus() ?? (await fetchStatus());
+      let latest = status() ?? (await fetchStatus());
       if (needsFresh?.(latest)) {
         latest = await fetchStatus();
       }
@@ -1068,9 +960,8 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     busy.set(true);
     try {
       await initialize();
-      const currentRaw = rawStatus() ?? (await fetchStatus());
-      const currentEffective = applyLegacyConnectionFallback(currentRaw, legacyConnection());
-      const basePolicy = normalizeDictationPolicy(currentRaw.policy);
+      const current = status() ?? (await fetchStatus());
+      const basePolicy = normalizeDictationPolicy(current.policy);
       let nextTarget = basePolicy.target;
       if (fields.model !== undefined) {
         if (
@@ -1084,14 +975,14 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
           };
         } else if (
           !nextTarget &&
-          currentEffective.resolved &&
-          protocolSupportsModelAndHints(currentEffective.resolved.protocol) &&
-          currentEffective.resolved.basis !== null
+          current.resolved &&
+          protocolSupportsModelAndHints(current.resolved.protocol) &&
+          current.resolved.basis !== null
         ) {
           nextTarget = {
             kind: 'connection',
-            connectionId: currentEffective.resolved.connectionId,
-            protocol: currentEffective.resolved.protocol,
+            connectionId: current.resolved.connectionId,
+            protocol: current.resolved.protocol,
             model: normalizeOptionalText(fields.model),
           };
         }
@@ -1161,7 +1052,6 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     listenOnOpen,
     holdToDictate,
     microphone,
-    legacyConnection,
     status,
     policy,
     choices,
@@ -1257,17 +1147,13 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         return fallback;
       }
     },
-    async recordingConnection(): Promise<DictationRecordingTarget | undefined> {
+    async recordingConnection(): Promise<DictationRecordingTarget> {
       await initialize();
       if (!enabled()) throw new Error(tr('Dictation is off'));
       const latest = await refresh({ force: true });
       if (!enabled()) throw new Error(tr('Dictation is off'));
       if (!latest) throw new Error(tr('Choose a transcription connection in Dictation settings.'));
-      const outcome = resolveRecordingTarget(
-        latest,
-        Boolean(host.legacyDictationKey()),
-        legacyConnection(),
-      );
+      const outcome = resolveRecordingTarget(latest);
       switch (outcome.kind) {
         case 'ready':
           return outcome.basis;
@@ -1275,8 +1161,6 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
           return latest.policy.language
             ? { localNative: true, modelId: outcome.modelId, language: latest.policy.language }
             : { localNative: true, modelId: outcome.modelId };
-        case 'legacy':
-          return undefined;
         case 'blocked':
           throw new Error(tr(outcome.messageKey));
         case 'unconfigured':

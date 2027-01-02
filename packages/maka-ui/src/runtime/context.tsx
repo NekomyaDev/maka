@@ -39,7 +39,6 @@ import {
   MAKA_UI_FALLBACK_RUNTIMES_KEY,
   MAKA_UI_RUNTIME_CONTEXTS_KEY,
   resolveSharedContextSlot,
-  resolveThemeFromUiTheme,
   UI_RUNTIME_CONTRACT_VERSION,
   type RuntimeRegistry,
   type UiRuntimeContract,
@@ -183,31 +182,13 @@ export function useUiRuntime(): UiRuntimeContract<JSX.Element> {
   return ctx() ?? getFallbackRegistry().current() ?? createStandaloneFallbackRuntime();
 }
 
-function resolveThemeForRuntime(runtime: UiRuntimeContract<JSX.Element>): ResolvedTheme {
-  const direct = runtime.theme.resolved?.();
-  if (direct) return direct;
-  return resolveThemeFromUiTheme(
-    runtime.theme,
-    {
-      systemColorScheme: colorScheme() === 'dark' ? 'dark' : 'light',
-      os: platform.os,
-      idiom: platform.idiom,
-    },
-    {
-      highContrast: runtime.shared?.highContrast?.(),
-      reducedMotion: runtime.shared?.reducedMotion?.() ?? reduceMotion(),
-      uiScale: runtime.shared?.uiScale?.(),
-    },
-  );
-}
-
 /**
  * Returns the active `ResolvedTheme` snapshot from the current UI root.
  * Reads reactive signals inside `theme.resolved()` so components re-render automatically on
  * appearance, Look, contrast, or motion updates.
  */
 export function useResolvedTheme(): ResolvedTheme {
-  return resolveThemeForRuntime(useUiRuntime());
+  return useUiRuntime().theme.resolved();
 }
 
 /**
@@ -280,9 +261,9 @@ export function useUiShared(): Required<UiRuntimeSharedContext> {
     isRtl: () =>
       shared?.isRtl?.() ??
       resolveStandaloneIsRtl(shared?.locale?.() ?? locale(), localeSettings().languages),
-    highContrast: () => shared?.highContrast?.() ?? resolveThemeForRuntime(runtime).highContrast,
+    highContrast: () => shared?.highContrast?.() ?? runtime.theme.resolved().highContrast,
     reducedMotion: () => shared?.reducedMotion?.() ?? reduceMotion(),
-    uiScale: () => shared?.uiScale?.() ?? resolveThemeForRuntime(runtime).uiScale,
+    uiScale: () => shared?.uiScale?.() ?? runtime.theme.resolved().uiScale,
     isTouchIdiom: () =>
       shared?.isTouchIdiom?.() ?? (platform.idiom === 'phone' || platform.idiom === 'pad'),
   };

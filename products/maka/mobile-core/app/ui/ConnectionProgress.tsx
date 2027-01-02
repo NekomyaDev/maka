@@ -49,7 +49,7 @@ function GlassConnectionProgress(props: { text: string }) {
   effect(() => {
     if (reduceMotion()) return;
     void opacity.keyframes([1, 0.84, 1], {
-      duration: motion.skeletonPulse,
+      duration: motion.pulse,
       easing: 'easeInOut',
       iterations: 'infinite',
     });

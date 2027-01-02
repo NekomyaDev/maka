@@ -110,7 +110,6 @@ pub enum LocalAsrBackendKind {
     /// Dynamically loaded ONNX Runtime Whisper encoder-decoder model (cross-platform CPU fast tier).
     OnnxWhisper,
     /// Cross-platform Candle Q8_0 Qwen3-ASR encoder-decoder model (Apple Silicon Metal GPU or CPU quality tier).
-    #[serde(alias = "candle_qwen3_metal")]
     CandleQwen3,
 }
 

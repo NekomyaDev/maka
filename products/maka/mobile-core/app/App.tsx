@@ -1901,7 +1901,7 @@ function LaunchSurface() {
   const fade = createMotion();
   effect(() => {
     if (!isBootstrapped()) return;
-    void fade.play('fadeOut', { duration: motion.fast }).then(() => visible.set(false));
+    void fade.play('fadeOut', { duration: motion.overlayExit }).then(() => visible.set(false));
   });
   return (
     <If when={visible()}>

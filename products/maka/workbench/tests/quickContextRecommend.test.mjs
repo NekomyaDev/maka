@@ -30,9 +30,7 @@ import {
   resolveRowPluginName,
   MAX_APPS_PER_ENTRY,
   MAX_RECOMMENDED,
-  migrateUsage,
   normalizeAppId,
-  parseLibraryToolKinds,
   ranked,
   recommended,
   recordUse,
@@ -171,49 +169,19 @@ test('recordUse lets a 9th new app displace the lowest-count bucket and climb on
   );
 });
 
-test('legacy Used records score cleanly and migrateUsage preserves and merges contextual fields', () => {
+test('minimal Used records without contextual fields score and upgrade cleanly on recordUse', () => {
   const now = localTimestamp(16);
-  const legacyOnly = {
-    'quick-library-ui/tool/uuid-1': { uses: 5, lastUsed: now - 10_000 },
+  const minimalOnly = {
+    'quick-library-ui/snippets/uuid-1': { uses: 5, lastUsed: now - 10_000 },
   };
-  assert.ok(contextualWeight(legacyOnly['quick-library-ui/tool/uuid-1'], { now }) > 5);
+  assert.ok(contextualWeight(minimalOnly['quick-library-ui/snippets/uuid-1'], { now }) > 5);
 
-  const upgraded = recordUse(legacyOnly, 'quick-library-ui/tool/uuid-1', now, {
+  const upgraded = recordUse(minimalOnly, 'quick-library-ui/snippets/uuid-1', now, {
     app: 'com.apple.Terminal',
   });
-  assert.equal(upgraded['quick-library-ui/tool/uuid-1'].uses, 6);
-  assert.equal(upgraded['quick-library-ui/tool/uuid-1'].apps['com.apple.terminal'], 1);
-  assert.equal(upgraded['quick-library-ui/tool/uuid-1'].buckets.afternoon, 1);
-
-  const libraryKinds = parseLibraryToolKinds(
-    JSON.stringify([{ id: 'uuid-1', kind: 'snippet', name: 'Sig', value: 'Hi' }]),
-  );
-  const raw = {
-    'quick-library-ui/tool/uuid-1': {
-      uses: 2,
-      lastUsed: now - 5_000,
-      apps: { 'com.apple.Safari': 2, 'com.figma.Desktop': 1 },
-      buckets: { morning: 2 },
-    },
-    'quick-library-ui/snippets/uuid-1': {
-      uses: 3,
-      lastUsed: now,
-      apps: { 'com.apple.safari': 1, 'com.microsoft.vscode': 2 },
-      buckets: { morning: 1, afternoon: 2 },
-    },
-  };
-  const { value, migrated } = migrateUsage(raw, libraryKinds);
-  assert.equal(migrated, true);
-  assert.deepEqual(value['quick-library-ui/snippets/uuid-1'], {
-    uses: 5,
-    lastUsed: now,
-    apps: {
-      'com.apple.safari': 3,
-      'com.microsoft.vscode': 2,
-      'com.figma.desktop': 1,
-    },
-    buckets: { morning: 3, afternoon: 2 },
-  });
+  assert.equal(upgraded['quick-library-ui/snippets/uuid-1'].uses, 6);
+  assert.equal(upgraded['quick-library-ui/snippets/uuid-1'].apps['com.apple.terminal'], 1);
+  assert.equal(upgraded['quick-library-ui/snippets/uuid-1'].buckets.afternoon, 1);
 });
 
 test('unread reminders always sort ahead of high-weight contextual items and dedupe by newest timestamp', () => {

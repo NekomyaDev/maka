@@ -5478,7 +5478,6 @@
   "Use tools": "Инструменты",
   "Manage connections": "Управление подключениями",
   "Not tested": "Не проверено",
-  "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "Не удалось импортировать подключение MiniCPM ({reason}). Выберите подключение в настройках.",
   "Live interaction": "Общение в реальном времени",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · Серверы с поддержкой OpenAI Realtime",
   "Test connection and microphone": "Проверить связь и микрофон",

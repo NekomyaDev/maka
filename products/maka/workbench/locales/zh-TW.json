@@ -5478,7 +5478,6 @@
   "Use tools": "呼叫工具",
   "Manage connections": "管理連線",
   "Not tested": "尚未測試",
-  "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "無法匯入 MiniCPM 連線（{reason}）。請在設定中選擇連線。",
   "Live interaction": "即時互動",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · 相容於 OpenAI Realtime 的服務",
   "Test connection and microphone": "測試連線與麥克風",

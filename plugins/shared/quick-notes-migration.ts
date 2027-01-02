@@ -17,14 +17,7 @@
  * under the License.
  */
 
-import {
-  LEGACY_LIBRARY_ITEMS_KEY,
-  migrateUsage,
-  parseLibraryToolKinds,
-  parseUsage,
-} from './quick-results.ts';
-
-const USAGE_KEY = 'maka.quick-launcher.usage';
+const LEGACY_LIBRARY_ITEMS_KEY = 'maka.quick-library.items';
 const QUEUE_SYMBOL = Symbol.for('maka.quick-library.storage-queue');
 
 interface LegacyLibraryEntry {
@@ -110,21 +103,6 @@ export async function migrateLegacyQuickNotes(
       typeof entry.value === 'string',
   );
   if (legacyNotes.length === 0) return { migratedCount: 0, cleanedLibrary: false };
-
-  // Rewrite legacy usage keys before removing note kinds from LEGACY_LIBRARY_ITEMS_KEY.
-  try {
-    const rawUsage = await deps.storage.getItem(USAGE_KEY);
-    if (rawUsage !== null) {
-      const parsedUsage = parseUsage(rawUsage);
-      const kinds = parseLibraryToolKinds(rawLibrary);
-      const { value, migrated } = migrateUsage(parsedUsage, kinds);
-      if (migrated) {
-        await deps.storage.setItem(USAGE_KEY, JSON.stringify(value));
-      }
-    }
-  } catch {
-    // Damaged usage JSON must not block migrating the user's note content.
-  }
 
   const migratedIds = new Set<string>();
   for (const item of legacyNotes) {

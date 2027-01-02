@@ -99,11 +99,9 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
         ))
         .map_err(|_| "notes_namespace_serialize_failed".to_owned())?;
         let dir_hash = hex::encode(Sha256::digest(identity));
-        let legacy_dir = root.canonical_path().join("notes");
         let notes_dir = root.canonical_path().join("plugin-data").join(dir_hash);
         let dir_for_init = notes_dir.clone();
         tokio::task::spawn_blocking(move || {
-            migrate_legacy_dir_once(&legacy_dir, &dir_for_init)?;
             ensure_dirs(&dir_for_init)?;
             sweep_stale_temp_assets(&dir_for_init);
             Ok::<_, String>(())
@@ -2416,36 +2414,6 @@ fn import_mime_for_extension(ext: &str) -> Option<&'static str> {
         "mkv" => Some("video/x-matroska"),
         _ => None,
     }
-}
-
-fn dir_has_any_file(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() || (path.is_dir() && dir_has_any_file(&path)) {
-            return true;
-        }
-    }
-    false
-}
-
-fn migrate_legacy_dir_once(legacy_dir: &Path, notes_dir: &Path) -> Result<(), String> {
-    if !legacy_dir.is_dir() {
-        return Ok(());
-    }
-    if notes_dir.exists() {
-        if dir_has_any_file(notes_dir) {
-            return Ok(());
-        }
-        fs::remove_dir_all(notes_dir)
-            .map_err(|e| format!("notes_migrate_clear_empty_target_failed: {e}"))?;
-    }
-    if let Some(parent) = notes_dir.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("notes_migrate_parent_failed: {e}"))?;
-    }
-    fs::rename(legacy_dir, notes_dir).map_err(|e| format!("notes_migrate_rename_failed: {e}"))
 }
 
 fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutput, String> {

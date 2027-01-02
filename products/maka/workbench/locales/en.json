@@ -5478,7 +5478,6 @@
   "Use tools": "Use tools",
   "Manage connections": "Manage connections",
   "Not tested": "Not tested",
-  "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.": "Could not import the MiniCPM connection ({reason}). Choose a connection in Settings.",
   "Live interaction": "Live interaction",
   "gpt-realtime · OpenAI Realtime-compatible servers": "gpt-realtime · OpenAI Realtime-compatible servers",
   "Test connection and microphone": "Test connection and microphone",
