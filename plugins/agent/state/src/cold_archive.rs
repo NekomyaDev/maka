@@ -3327,7 +3327,7 @@ pub(crate) fn migrate_archives_v115(
         // so post-thaw session_history::run_source sees spec == admission.fact.spec.
         for (run_id, new_spec_bytes) in migrated.remapped_run_specs {
             let spec_blob = crate::ContentBlob::new(new_spec_bytes);
-            let new_spec_cid = spec_blob.store(c)?;
+            let new_spec_cid = spec_blob.store_v94_to_v133(c)?;
             if let Some(old_spec_cid) = load_run_spec_cid
                 .query_row([&run_id], |r| r.get::<_, i64>(0))
                 .optional()?
@@ -3418,6 +3418,12 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        if version < 134 {
+            Connection::open(base.join("root").join(maka_event_log::root::ROOT_DATABASE))
+                .unwrap()
+                .execute_batch("ALTER TABLE contents ADD COLUMN payload_size INTEGER;")
+                .unwrap();
+        }
         let data = root.data_writer().unwrap();
         let store = crate::Store::new(
             data.clone(),
@@ -3601,6 +3607,10 @@ mod tests {
         {
             f(&c).unwrap()
         }
+        if version < 134 {
+            c.execute_batch("ALTER TABLE contents DROP COLUMN payload_size;")
+                .unwrap();
+        }
         c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
         (
             temp,
@@ -3618,7 +3628,7 @@ mod tests {
             bytes.extend(sha2::Sha256::digest(n.to_le_bytes()));
         }
         let sha = maka_agent_facts::artifact::content_digest(&bytes);
-        let cid = content::put(c, &sha, &bytes).unwrap();
+        let cid = content::put_v94_to_v133(c, &sha, &bytes).unwrap();
         c.execute(
             "INSERT INTO agent_content_pins(run,content_id) VALUES(?,?)",
             params![run.to_string(), cid],
@@ -5271,6 +5281,8 @@ mod tests {
         )
         .unwrap();
         content::register_sql_functions(&c).unwrap();
+        c.execute_batch("ALTER TABLE contents DROP COLUMN payload_size;")
+            .unwrap();
         for f in maka_event_log::ROOT_MIGRATIONS
             .iter()
             .chain(crate::MIGRATIONS)

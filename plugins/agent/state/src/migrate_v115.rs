@@ -861,7 +861,7 @@ fn record_content_remap(
     old_sha: &str,
     new_blob: &ContentBlob,
 ) -> Result<(i64, String, u64), StoreError> {
-    let new_id = new_blob.store(c)?;
+    let new_id = new_blob.store_v94_to_v133(c)?;
     let new_sha = new_blob.reference().digest.clone();
     let new_bytes = new_blob.reference().bytes;
     if new_id != old_id {
@@ -1420,7 +1420,7 @@ fn migrate_external_steering(c: &Connection, index: &mut RemapIndex) -> Result<(
                 bytes: new_input_bytes,
             };
         } else {
-            let new_input_cid = new_input_blob.store(c)?;
+            let new_input_cid = new_input_blob.store_v94_to_v133(c)?;
             c.prepare_cached(
                 "INSERT OR IGNORE INTO agent_content_pins(run, content_id) VALUES (?1, ?2)",
             )?
@@ -2274,7 +2274,7 @@ fn migrate_active_snapshots_and_adoptions(
                 }
                 if page_changed {
                     let blob = ContentBlob::json(&page_val)?;
-                    let new_page_cid = blob.store(c)?;
+                    let new_page_cid = blob.store_v94_to_v133(c)?;
                     let new_ref = blob.reference().clone();
                     if new_page_cid != old_page_cid {
                         c.execute(
@@ -3110,7 +3110,7 @@ mod tests {
         .unwrap();
 
         let spec_blob = ContentBlob::json(&json!({"dummy": true})).unwrap();
-        let spec_cid = spec_blob.store(&db).unwrap();
+        let spec_cid = spec_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             r#"INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id) VALUES (?1, 1, '"o"', 'w-1', ?2)"#,
             params![worker_run.to_string(), spec_cid],
@@ -3252,7 +3252,10 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         let all = combined_all_migrations();
         migration::run(&db, &all[..all.partition_point(|m| m.version < 117)]).unwrap();
-        let spec = ContentBlob::json(&json!({})).unwrap().store(&db).unwrap();
+        let spec = ContentBlob::json(&json!({}))
+            .unwrap()
+            .store_v94_to_v133(&db)
+            .unwrap();
         let admit = |worker: &str, sequence: i64, terminal: Option<&str>| {
             let run = RunId::new().to_string();
             db.execute(
@@ -3435,7 +3438,7 @@ mod tests {
             value: json!({ "isBot": true, "dismissedBy": "bot", "text": "bot prose stays" }),
         };
         let old_outcome_blob = ContentBlob::json(&old_outcome_val).unwrap();
-        let old_outcome_cid = old_outcome_blob.store(&db).unwrap();
+        let old_outcome_cid = old_outcome_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             r#"INSERT INTO application_operations(deployment, namespace, operation, source_revision, request_json, request_encoding, outcome_content_id, outcome_json, cleanup_json, contract_digest)
              VALUES (?1, ?2, ?3, 1, ?4, 0, ?5, '{"kind":"returned","result_version":1}', '{"kind":"confirmed"}', ?6)"#,
@@ -3494,7 +3497,7 @@ mod tests {
             "surface": "bot"
         });
         let user_store_blob = ContentBlob::json(&user_store_val).unwrap();
-        let user_store_cid = user_store_blob.store(&db).unwrap();
+        let user_store_cid = user_store_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_session_values(session, key, value_content_id, fact_id) VALUES ('s-user', 'telegram_profile', ?1, 'f-sv')",
             [user_store_cid],
@@ -3518,7 +3521,7 @@ mod tests {
 
         let dummy_blob = ContentBlob::json(&json!({})).unwrap();
         let dummy_ref = dummy_blob.reference().clone();
-        let dummy_cid = dummy_blob.store(&db).unwrap();
+        let dummy_cid = dummy_blob.store_v94_to_v133(&db).unwrap();
 
         let make_legacy_msg_input = |text: &str| {
             let mi = MessageInput {
@@ -3575,7 +3578,7 @@ mod tests {
         let (src1_json, src1_orig_digest) =
             make_legacy_root_source("m-1", "user wrote bot_worker and bot/7 in prose");
         let src1_blob = ContentBlob::json(&src1_json).unwrap();
-        let src1_cid = src1_blob.store(&db).unwrap();
+        let src1_cid = src1_blob.store_v94_to_v133(&db).unwrap();
 
         let mut run1_input_json = serde_json::to_value(RunInput::Message {
             content: MessageInput::from("placeholder".to_owned()),
@@ -3587,7 +3590,7 @@ mod tests {
             make_legacy_msg_input("user wrote bot_worker and bot/7 in prose");
         run1_input_json["source_messages"] = json!([src1_json]);
         let run1_input_blob = ContentBlob::json(&run1_input_json).unwrap();
-        let run1_input_cid = run1_input_blob.store(&db).unwrap();
+        let run1_input_cid = run1_input_blob.store_v94_to_v133(&db).unwrap();
 
         let binding = ModelBinding {
             host_root_id: None,
@@ -3644,7 +3647,7 @@ mod tests {
         let run1 = RunId::new();
         let run1_spec = make_run_spec("t-1", "m-1", run1_input_blob.reference().clone());
         let run1_spec_blob = ContentBlob::json(&run1_spec).unwrap();
-        let run1_spec_cid = run1_spec_blob.store(&db).unwrap();
+        let run1_spec_cid = run1_spec_blob.store_v94_to_v133(&db).unwrap();
 
         db.execute(
             "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id) VALUES (?1, 1, ?2, ?3, ?4)",
@@ -3661,7 +3664,7 @@ mod tests {
         let (pending_src_json, pending_orig_digest) =
             make_legacy_root_source("m-pending", "pending bot_worker prose");
         let pending_src_blob = ContentBlob::json(&pending_src_json).unwrap();
-        let pending_src_cid = pending_src_blob.store(&db).unwrap();
+        let pending_src_cid = pending_src_blob.store_v94_to_v133(&db).unwrap();
         let mut pending_input_json = serde_json::to_value(RunInput::Message {
             content: MessageInput::from("placeholder".to_owned()),
             request_fingerprint: Some("fp-pending".into()),
@@ -3671,7 +3674,7 @@ mod tests {
         pending_input_json["content"] = make_legacy_msg_input("pending bot_worker prose");
         pending_input_json["source_messages"] = json!([pending_src_json]);
         let pending_input_blob = ContentBlob::json(&pending_input_json).unwrap();
-        let pending_input_cid = pending_input_blob.store(&db).unwrap();
+        let pending_input_cid = pending_input_blob.store_v94_to_v133(&db).unwrap();
         let pending_spec =
             make_run_spec("t-3", "m-pending", pending_input_blob.reference().clone());
 
@@ -3692,7 +3695,7 @@ mod tests {
             },
         };
         let q_ev1_blob = ContentBlob::json(&q_ev1).unwrap();
-        let q_ev1_cid = q_ev1_blob.store(&db).unwrap();
+        let q_ev1_cid = q_ev1_blob.store_v94_to_v133(&db).unwrap();
 
         let q_ev2 = crate::queue::Event::Consumed {
             cut: crate::queue::Consume {
@@ -3704,7 +3707,7 @@ mod tests {
             target: crate::queue::DeliveryTarget::Run,
         };
         let q_ev2_blob = ContentBlob::json(&q_ev2).unwrap();
-        let q_ev2_cid = q_ev2_blob.store(&db).unwrap();
+        let q_ev2_cid = q_ev2_blob.store_v94_to_v133(&db).unwrap();
 
         let q_ev3 = crate::queue::Event::Command {
             expected_revision: 2,
@@ -3723,7 +3726,7 @@ mod tests {
             },
         };
         let q_ev3_blob = ContentBlob::json(&q_ev3).unwrap();
-        let q_ev3_cid = q_ev3_blob.store(&db).unwrap();
+        let q_ev3_cid = q_ev3_blob.store_v94_to_v133(&db).unwrap();
 
         db.execute(
             "INSERT INTO agent_queue_events(session, revision, id, at, body_content_id) VALUES
@@ -3757,7 +3760,7 @@ mod tests {
             "fact": { "kind": "run_admitted", "spec": run1_spec_blob.reference() }
         });
         let f1_blob = ContentBlob::json(&f1).unwrap();
-        let f1_cid = f1_blob.store(&db).unwrap();
+        let f1_cid = f1_blob.store_v94_to_v133(&db).unwrap();
         let p1 = chain_prefix_digest(&seed, 1, &f1_blob.reference().digest).unwrap();
 
         let src_cap1 = RequestSource {
@@ -3776,14 +3779,14 @@ mod tests {
             current_revision: 1,
         };
         let src_cap1_blob = ContentBlob::json(&src_cap1).unwrap();
-        let src_cap1_cid = src_cap1_blob.store(&db).unwrap();
+        let src_cap1_cid = src_cap1_blob.store_v94_to_v133(&db).unwrap();
 
         let proj1_json = json!({
             "input": run1_input_blob.reference(),
             "botOpenChoicesDigest": "sha256:abc123"
         });
         let proj1_blob = ContentBlob::json(&proj1_json).unwrap();
-        let proj1_cid = proj1_blob.store(&db).unwrap();
+        let proj1_cid = proj1_blob.store_v94_to_v133(&db).unwrap();
 
         let step1 = StepId::new();
         let req1_spec = RequestSpec {
@@ -3822,7 +3825,7 @@ mod tests {
             },
         };
         let req1_spec_blob = ContentBlob::json(&req1_spec).unwrap();
-        let req1_spec_cid = req1_spec_blob.store(&db).unwrap();
+        let req1_spec_cid = req1_spec_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_request_specs(step, run, content_id) VALUES (?1, ?2, ?3)",
             params![step1.to_string(), run1.to_string(), req1_spec_cid],
@@ -3844,7 +3847,7 @@ mod tests {
             "fact": { "kind": "step_prepared", "step": step1, "request": req1_spec_blob.reference(), "adjudications": [] }
         });
         let f2_blob = ContentBlob::json(&f2).unwrap();
-        let f2_cid = f2_blob.store(&db).unwrap();
+        let f2_cid = f2_blob.store_v94_to_v133(&db).unwrap();
         let p2 = chain_prefix_digest(&p1, 2, &f2_blob.reference().digest).unwrap();
 
         // --- Run 2: follow-up Run whose RequestSource freezes Run 1's cut (seq 2) and current (seq 3), plus ContextCompacted ---
@@ -3855,10 +3858,10 @@ mod tests {
             source_messages: Vec::new(),
         })
         .unwrap();
-        let run2_input_cid = run2_input_blob.store(&db).unwrap();
+        let run2_input_cid = run2_input_blob.store_v94_to_v133(&db).unwrap();
         let run2_spec = make_run_spec("t-2", "m-2", run2_input_blob.reference().clone());
         let run2_spec_blob = ContentBlob::json(&run2_spec).unwrap();
-        let run2_spec_cid = run2_spec_blob.store(&db).unwrap();
+        let run2_spec_cid = run2_spec_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id) VALUES (?1, 1, ?2, ?3, ?4)",
             params![run2.to_string(), &owner_json, session, run2_spec_cid],
@@ -3875,7 +3878,7 @@ mod tests {
             "fact": { "kind": "run_admitted", "spec": run2_spec_blob.reference() }
         });
         let f3_blob = ContentBlob::json(&f3).unwrap();
-        let f3_cid = f3_blob.store(&db).unwrap();
+        let f3_cid = f3_blob.store_v94_to_v133(&db).unwrap();
         let p3 = chain_prefix_digest(&p2, 3, &f3_blob.reference().digest).unwrap();
 
         let src_cap2 = RequestSource {
@@ -3894,7 +3897,7 @@ mod tests {
             current_revision: 1,
         };
         let src_cap2_blob = ContentBlob::json(&src_cap2).unwrap();
-        let src_cap2_cid = src_cap2_blob.store(&db).unwrap();
+        let src_cap2_cid = src_cap2_blob.store_v94_to_v133(&db).unwrap();
 
         let step2 = StepId::new();
         let req2_spec = RequestSpec {
@@ -3926,7 +3929,7 @@ mod tests {
             },
         };
         let req2_spec_blob = ContentBlob::json(&req2_spec).unwrap();
-        let req2_spec_cid = req2_spec_blob.store(&db).unwrap();
+        let req2_spec_cid = req2_spec_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_request_specs(step, run, content_id) VALUES (?1, ?2, ?3)",
             params![step2.to_string(), run2.to_string(), req2_spec_cid],
@@ -3943,7 +3946,7 @@ mod tests {
             "fact": { "kind": "step_prepared", "step": step2, "request": req2_spec_blob.reference(), "adjudications": [] }
         });
         let f4_blob = ContentBlob::json(&f4).unwrap();
-        let f4_cid = f4_blob.store(&db).unwrap();
+        let f4_cid = f4_blob.store_v94_to_v133(&db).unwrap();
         let p4 = chain_prefix_digest(&p3, 4, &f4_blob.reference().digest).unwrap();
 
         let compacted = CompactedContext {
@@ -3962,7 +3965,7 @@ mod tests {
             work_facts_delta: None,
         };
         let compacted_blob = ContentBlob::json(&compacted).unwrap();
-        let compacted_cid = compacted_blob.store(&db).unwrap();
+        let compacted_cid = compacted_blob.store_v94_to_v133(&db).unwrap();
 
         let f5 = json!({
             "schemaVersion": SCHEMA_VERSION,
@@ -3974,7 +3977,7 @@ mod tests {
             "fact": { "kind": "context_compacted", "baseline": compacted_blob.reference() }
         });
         let f5_blob = ContentBlob::json(&f5).unwrap();
-        let f5_cid = f5_blob.store(&db).unwrap();
+        let f5_cid = f5_blob.store_v94_to_v133(&db).unwrap();
         let p5 = chain_prefix_digest(&p4, 5, &f5_blob.reference().digest).unwrap();
 
         db.execute(
@@ -4031,7 +4034,7 @@ mod tests {
             "continuation": { "kind": "unavailable", "reason": "bot" }
         });
         let snap_blob = ContentBlob::json(&snap_manifest).unwrap();
-        let snap_cid = snap_blob.store(&db).unwrap();
+        let snap_cid = snap_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_history_snapshots(snapshot, owner, session, request_json, manifest_content_id) VALUES (?1, ?2, ?3, '{}', ?4)",
             params![&snap_id, &owner_json, session, snap_cid],
@@ -4530,7 +4533,7 @@ mod tests {
             .unwrap();
 
         let dummy_blob = ContentBlob::json(&json!({})).unwrap();
-        let dummy_cid = dummy_blob.store(&db).unwrap();
+        let dummy_cid = dummy_blob.store_v94_to_v133(&db).unwrap();
         let dummy_ref = dummy_blob.reference().clone();
 
         let run1 = RunId::new();
@@ -4549,7 +4552,7 @@ mod tests {
             source_messages: vec![],
         };
         let run1_input_blob = ContentBlob::json(&run1_input).unwrap();
-        let run1_input_cid = run1_input_blob.store(&db).unwrap();
+        let run1_input_cid = run1_input_blob.store_v94_to_v133(&db).unwrap();
         let run1_spec = test_run_spec(
             &owner,
             session,
@@ -4560,7 +4563,7 @@ mod tests {
             dummy_ref.clone(),
         );
         let run1_spec_blob = ContentBlob::json(&run1_spec).unwrap();
-        let run1_spec_cid = run1_spec_blob.store(&db).unwrap();
+        let run1_spec_cid = run1_spec_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id) VALUES (?1, 1, ?2, ?3, ?4)",
             params![run1.to_string(), &owner_json, session, run1_spec_cid],
@@ -4602,15 +4605,15 @@ mod tests {
         src_val["content"]["quotes"][0]["sourceMessageId"] = json!("bot/1");
         src_val["unprepared_content"]["quotes"][0]["sourceMessageId"] = json!("bot/1");
         let old_src_blob = ContentBlob::json(&src_val).unwrap();
-        let old_src_cid = old_src_blob.store(&db).unwrap();
+        let old_src_cid = old_src_blob.store_v94_to_v133(&db).unwrap();
 
         let res_blob = ContentBlob::json(&json!([])).unwrap();
-        let res_cid = res_blob.store(&db).unwrap();
+        let res_cid = res_blob.store_v94_to_v133(&db).unwrap();
 
         let mut agg_val = serde_json::to_value(&mi).unwrap();
         agg_val["quotes"][0]["sourceMessageId"] = json!("bot/1");
         let old_agg_blob = ContentBlob::json(&agg_val).unwrap();
-        let old_agg_cid = old_agg_blob.store(&db).unwrap();
+        let old_agg_cid = old_agg_blob.store_v94_to_v133(&db).unwrap();
 
         let consume = Consume {
             session: session.into(),
@@ -4634,7 +4637,7 @@ mod tests {
             input: old_agg_blob.reference().clone(),
         };
         let old_desc_blob = ContentBlob::json(&old_desc).unwrap();
-        let old_desc_cid = old_desc_blob.store(&db).unwrap();
+        let old_desc_cid = old_desc_blob.store_v94_to_v133(&db).unwrap();
 
         let steer_spec = test_run_spec(
             &owner,
@@ -4663,7 +4666,7 @@ mod tests {
             },
         };
         let enq_blob = ContentBlob::json(&enq_event).unwrap();
-        let enq_cid = enq_blob.store(&db).unwrap();
+        let enq_cid = enq_blob.store_v94_to_v133(&db).unwrap();
 
         let consumed_event = QueueEvent::Consumed {
             cut: consume,
@@ -4675,7 +4678,7 @@ mod tests {
             },
         };
         let consumed_blob = ContentBlob::json(&consumed_event).unwrap();
-        let consumed_cid = consumed_blob.store(&db).unwrap();
+        let consumed_cid = consumed_blob.store_v94_to_v133(&db).unwrap();
 
         db.execute(
             "INSERT INTO agent_queue_events(session, revision, id, at, body_content_id) VALUES
@@ -4707,7 +4710,7 @@ mod tests {
             "fact": { "kind": "run_admitted", "spec": run1_spec_blob.reference() }
         });
         let f1_blob = ContentBlob::json(&f1).unwrap();
-        let f1_cid = f1_blob.store(&db).unwrap();
+        let f1_cid = f1_blob.store_v94_to_v133(&db).unwrap();
         let f2_id = FactId::new();
         let f2 = json!({
             "schemaVersion": SCHEMA_VERSION,
@@ -4725,7 +4728,7 @@ mod tests {
             }
         });
         let f2_blob = ContentBlob::json(&f2).unwrap();
-        let f2_cid = f2_blob.store(&db).unwrap();
+        let f2_cid = f2_blob.store_v94_to_v133(&db).unwrap();
 
         let p0 = seed_prefix_digest(&owner, session).unwrap();
         let p1 = chain_prefix_digest(&p0, 1, &f1_blob.reference().digest).unwrap();
@@ -4939,7 +4942,7 @@ mod tests {
             .unwrap();
 
         let dummy_blob = ContentBlob::json(&json!({})).unwrap();
-        let dummy_cid = dummy_blob.store(&db).unwrap();
+        let dummy_cid = dummy_blob.store_v94_to_v133(&db).unwrap();
         let dummy_ref = dummy_blob.reference().clone();
 
         // Build legacy snapshot manifest with Continuation::Unavailable { reason: "bot" }
@@ -4966,7 +4969,7 @@ mod tests {
         .unwrap();
         legacy_manifest["continuation"]["reason"] = json!("bot");
         let old_manifest_blob = ContentBlob::json(&legacy_manifest).unwrap();
-        let old_manifest_cid = old_manifest_blob.store(&db).unwrap();
+        let old_manifest_cid = old_manifest_blob.store_v94_to_v133(&db).unwrap();
 
         db.execute(
             "INSERT INTO agent_history_snapshots(snapshot, owner, session, request_json, manifest_content_id)
@@ -4987,7 +4990,7 @@ mod tests {
             resume_discovery: false,
         };
         let adopt_input_blob = ContentBlob::json(&adopt_input).unwrap();
-        let adopt_input_cid = adopt_input_blob.store(&db).unwrap();
+        let adopt_input_cid = adopt_input_blob.store_v94_to_v133(&db).unwrap();
         let adopt_spec = test_run_spec(
             &owner,
             adopt_session,
@@ -5000,7 +5003,7 @@ mod tests {
             dummy_ref,
         );
         let adopt_spec_blob = ContentBlob::json(&adopt_spec).unwrap();
-        let adopt_spec_cid = adopt_spec_blob.store(&db).unwrap();
+        let adopt_spec_cid = adopt_spec_blob.store_v94_to_v133(&db).unwrap();
 
         let adopt_fact_id = FactId::new();
         let adopt_fact = json!({
@@ -5012,7 +5015,7 @@ mod tests {
             "fact": { "kind": "run_admitted", "spec": adopt_spec_blob.reference() }
         });
         let adopt_fact_blob = ContentBlob::json(&adopt_fact).unwrap();
-        let adopt_fact_cid = adopt_fact_blob.store(&db).unwrap();
+        let adopt_fact_cid = adopt_fact_blob.store_v94_to_v133(&db).unwrap();
         let p0 = seed_prefix_digest(&owner, adopt_session).unwrap();
         let p1 = chain_prefix_digest(&p0, 1, &adopt_fact_blob.reference().digest).unwrap();
 
@@ -5125,7 +5128,7 @@ mod tests {
             .as_i64();
 
         let dummy_blob = ContentBlob::json(&json!({})).unwrap();
-        let dummy_cid = dummy_blob.store(&db).unwrap();
+        let dummy_cid = dummy_blob.store_v94_to_v133(&db).unwrap();
         let dummy_ref = dummy_blob.reference().clone();
 
         // Snapshot S1 with legacy Continuation::Unavailable { reason: "bot" }.
@@ -5151,7 +5154,7 @@ mod tests {
         .unwrap();
         old_manifest["continuation"]["reason"] = json!("bot");
         let old_manifest_blob = ContentBlob::json(&old_manifest).unwrap();
-        let old_manifest_cid = old_manifest_blob.store(&db).unwrap();
+        let old_manifest_cid = old_manifest_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_history_snapshots(snapshot, owner, session, request_json, manifest_content_id)
              VALUES (?1, ?2, ?3, '{}', ?4)",
@@ -5170,7 +5173,7 @@ mod tests {
             resume_discovery: false,
         };
         let adopt_input_blob = ContentBlob::json(&adopt_input).unwrap();
-        let adopt_input_cid = adopt_input_blob.store(&db).unwrap();
+        let adopt_input_cid = adopt_input_blob.store_v94_to_v133(&db).unwrap();
         let adopt_spec = test_run_spec(
             &owner,
             adopt_session,
@@ -5183,7 +5186,7 @@ mod tests {
             dummy_ref.clone(),
         );
         let adopt_spec_blob = ContentBlob::json(&adopt_spec).unwrap();
-        let adopt_spec_cid = adopt_spec_blob.store(&db).unwrap();
+        let adopt_spec_cid = adopt_spec_blob.store_v94_to_v133(&db).unwrap();
 
         let adopt_fact_id = FactId::new();
         let adopt_fact = json!({
@@ -5195,7 +5198,7 @@ mod tests {
             "fact": { "kind": "run_admitted", "spec": adopt_spec_blob.reference() }
         });
         let adopt_fact_blob = ContentBlob::json(&adopt_fact).unwrap();
-        let adopt_fact_cid = adopt_fact_blob.store(&db).unwrap();
+        let adopt_fact_cid = adopt_fact_blob.store_v94_to_v133(&db).unwrap();
 
         // Add a second fact at sequence = 2 so tail_sequence is 2 and sequence = 1 is non-tail.
         let tail_fact_id = FactId::new();
@@ -5208,7 +5211,7 @@ mod tests {
             "fact": { "kind": "run_terminated", "terminal": "completed", "diagnostic": null }
         });
         let tail_fact_blob = ContentBlob::json(&tail_fact).unwrap();
-        let tail_fact_cid = tail_fact_blob.store(&db).unwrap();
+        let tail_fact_cid = tail_fact_blob.store_v94_to_v133(&db).unwrap();
 
         let p0 = seed_prefix_digest(&owner, adopt_session).unwrap();
         let p1 = chain_prefix_digest(&p0, 1, &adopt_fact_blob.reference().digest).unwrap();
@@ -5298,7 +5301,7 @@ mod tests {
             entries: downstream_entries.clone(),
         };
         let downstream_page_blob = ContentBlob::json(&downstream_page).unwrap();
-        let downstream_page_cid = downstream_page_blob.store(&db).unwrap();
+        let downstream_page_cid = downstream_page_blob.store_v94_to_v133(&db).unwrap();
         let downstream_manifest = Manifest {
             version: SNAPSHOT_VERSION,
             id: downstream_snap_id,
@@ -5317,7 +5320,7 @@ mod tests {
             applied_role: None,
         };
         let downstream_manifest_blob = ContentBlob::json(&downstream_manifest).unwrap();
-        let downstream_manifest_cid = downstream_manifest_blob.store(&db).unwrap();
+        let downstream_manifest_cid = downstream_manifest_blob.store_v94_to_v133(&db).unwrap();
         db.execute(
             "INSERT INTO agent_history_snapshots(snapshot, owner, session, request_json, manifest_content_id)
              VALUES (?1, ?2, ?3, '{}', ?4)",
@@ -5734,7 +5737,7 @@ mod tests {
         let session = "s-legacy-excluded-v115";
         let dummy_blob = ContentBlob::json(&json!({})).unwrap();
         let dummy_ref = dummy_blob.reference().clone();
-        let _ = dummy_blob.store(&db).unwrap();
+        let _ = dummy_blob.store_v94_to_v133(&db).unwrap();
 
         let make_pending_event = |req_id: &str, msg_id: &str, admission_in_body: &str| {
             let content = MessageInput::from(format!("pending {req_id}"));
@@ -5758,7 +5761,7 @@ mod tests {
             let mut src_json = serde_json::to_value(&rsm).unwrap();
             src_json["origin"]["kind"] = json!("bot_worker");
             let src_blob = ContentBlob::json(&src_json).unwrap();
-            let src_cid = src_blob.store(&db).unwrap();
+            let src_cid = src_blob.store_v94_to_v133(&db).unwrap();
 
             let mut inp_json = serde_json::to_value(RunInput::Message {
                 content,
@@ -5768,7 +5771,7 @@ mod tests {
             .unwrap();
             inp_json["source_messages"] = json!([src_json]);
             let inp_blob = ContentBlob::json(&inp_json).unwrap();
-            let inp_cid = inp_blob.store(&db).unwrap();
+            let inp_cid = inp_blob.store_v94_to_v133(&db).unwrap();
 
             let spec = RunSpec {
                 schema_version: SCHEMA_VERSION,
@@ -5834,7 +5837,7 @@ mod tests {
             let mut ev_json = serde_json::to_value(&ev).unwrap();
             ev_json["edit"]["request"]["spec"]["memoryAdmission"] = json!(admission_in_body);
             let ev_blob = ContentBlob::json(&ev_json).unwrap();
-            let ev_cid = ev_blob.store(&db).unwrap();
+            let ev_cid = ev_blob.store_v94_to_v133(&db).unwrap();
             (ev_cid, src_cid, inp_cid)
         };
 
@@ -5904,5 +5907,210 @@ mod tests {
                 MemoryAdmission::Disabled
             );
         }
+    }
+
+    #[test]
+    fn v115_migrates_frozen_archive_remapped_run_spec_with_new_digest_through_v134() {
+        use maka_agent_facts::{
+            durable::{BackendSpec, RunOrigin},
+            execution::ModelBinding,
+        };
+
+        let db = Connection::open_in_memory().unwrap();
+        maka_event_log::content::register_sql_functions(&db).unwrap();
+        db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migration::run(&db, &combined_migrations_before_115()).unwrap();
+
+        let owner = test_owner();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let session = "sess-frozen-new-spec-digest";
+        let run = RunId::new();
+        let ns_id = crate::namespace::ensure_id(&db, &owner_json, session)
+            .unwrap()
+            .as_i64();
+
+        let dummy_blob = ContentBlob::json(&json!({})).unwrap();
+        let dummy_cid = dummy_blob.store_v94_to_v133(&db).unwrap();
+        let dummy_ref = dummy_blob.reference().clone();
+
+        // Build a RunInput containing legacy origin kind "bot_worker" so v115 rewrites
+        // the archived RunInput and remaps RunSpec to a brand-new digest absent from hot contents.
+        let legacy_input = json!({
+            "kind": "message",
+            "content": { "text": "wake from legacy worker", "attachments": [] },
+            "request_fingerprint": null,
+            "source_messages": [{
+                "message_id": "m-legacy-worker-1",
+                "submitted_content_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "content": { "text": "wake from legacy worker", "attachments": [] },
+                "origin": { "kind": "bot_worker", "workerSessionId": "sess-worker-1" },
+                "unprepared_content": { "text": "wake from legacy worker", "attachments": [] },
+                "submitted_placement": "steering",
+                "disposition": "steering",
+                "submitted_intent": null,
+                "from_channel": false
+            }]
+        });
+        let input_blob = ContentBlob::json(&legacy_input).unwrap();
+        let input_cid = input_blob.store_v94_to_v133(&db).unwrap();
+
+        let mut old_spec = test_run_spec(
+            &owner,
+            session,
+            "turn-frozen-new-spec-1",
+            "m-legacy-worker-1",
+            RunOrigin::Local,
+            input_blob.reference().clone(),
+            dummy_ref.clone(),
+        );
+        old_spec.backend = BackendSpec::Model {
+            binding: ModelBinding {
+                host_root_id: None,
+                connection_id: "conn-1".into(),
+                connection_slug: "fixture".into(),
+                model: "fixture".into(),
+            },
+            descriptor: dummy_ref.clone(),
+        };
+        let old_spec_blob = ContentBlob::json(&old_spec).unwrap();
+        let old_spec_cid = old_spec_blob.store_v94_to_v133(&db).unwrap();
+        let old_spec_sha = old_spec_blob.reference().digest.clone();
+
+        let admit_fact_id = FactId::new();
+        let admit_fact = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "run": run,
+            "revision": 1,
+            "id": admit_fact_id,
+            "at": 200,
+            "fact": { "kind": "run_admitted", "spec": old_spec_blob.reference() }
+        });
+        let admit_fact_blob = ContentBlob::json(&admit_fact).unwrap();
+        let admit_fact_cid = admit_fact_blob.store_v94_to_v133(&db).unwrap();
+
+        let term_fact_id = FactId::new();
+        let term_fact = json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "run": run,
+            "revision": 2,
+            "id": term_fact_id,
+            "at": 210,
+            "fact": { "kind": "run_terminated", "terminal": "completed", "diagnostic": null }
+        });
+        let term_fact_blob = ContentBlob::json(&term_fact).unwrap();
+        let term_fact_cid = term_fact_blob.store_v94_to_v133(&db).unwrap();
+
+        let p0 = seed_prefix_digest(&owner, session).unwrap();
+        let p1 = chain_prefix_digest(&p0, 1, &admit_fact_blob.reference().digest).unwrap();
+        let p2 = chain_prefix_digest(&p1, 2, &term_fact_blob.reference().digest).unwrap();
+
+        db.execute(
+            "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
+             VALUES (?1, 1, ?2, ?3, ?4)",
+            params![run.to_string(), &owner_json, session, old_spec_cid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_facts(run, revision, sequence, id, schema_version, at, body_content_id)
+             VALUES (?1, 1, 1, ?2, 1, 200, ?3)",
+            params![run.to_string(), admit_fact_id.to_string(), admit_fact_cid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_facts(run, revision, sequence, id, schema_version, at, body_content_id)
+             VALUES (?1, 2, 2, ?2, 1, 210, ?3)",
+            params![run.to_string(), term_fact_id.to_string(), term_fact_cid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_session_history(namespace_id, sequence, run, admission_sequence, kind, prefix_digest, tool_start, opening_message, fact_id, result_source)
+             VALUES (?1, 1, ?2, 1, 'run_admitted', ?3, 0, 0, ?4, 0)",
+            params![ns_id, run.to_string(), encode_prefix_digest(&p1).unwrap(), admit_fact_id.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_session_history(namespace_id, sequence, run, admission_sequence, kind, prefix_digest, tool_start, opening_message, fact_id, result_source)
+             VALUES (?1, 2, ?2, 1, 'run_terminated', ?3, 0, 0, ?4, 0)",
+            params![ns_id, run.to_string(), encode_prefix_digest(&p2).unwrap(), term_fact_id.to_string()],
+        )
+        .unwrap();
+        for cid in [
+            dummy_cid,
+            input_cid,
+            old_spec_cid,
+            admit_fact_cid,
+            term_fact_cid,
+        ] {
+            db.execute(
+                "INSERT OR IGNORE INTO agent_content_pins(run, content_id) VALUES (?1, ?2)",
+                params![run.to_string(), cid],
+            )
+            .unwrap();
+        }
+        db.execute(
+            r#"INSERT INTO agent_runs(run, schema_version, revision, control_version, stopped, terminal, tokens, retries, cancelled_by_risk, replans, owner, session, admission_sequence, local)
+             VALUES (?1, 1, 2, 0, 0, '"completed"', 0, 0, 0, '[]', ?2, ?3, 1, 1)"#,
+            params![run.to_string(), &owner_json, session],
+        )
+        .unwrap();
+
+        // Freeze the session before v115 and purge the unreferenced hot RunInput row so hot Pass 1
+        // cannot rewrite the RunSpec; migrate_archives_v115 must insert the brand-new RunSpec digest
+        // on the pre-v134 contents schema via store_v94_to_v133.
+        let outcome =
+            crate::cold_archive::freeze_session_v1_for_test(&db, &owner_json, session, 1_000_000)
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::cold_archive::FreezeOutcome::Frozen { .. }
+        ));
+        db.execute("DELETE FROM contents WHERE id = ?1", [input_cid])
+            .unwrap();
+        let contents_before: i64 = db
+            .query_row("SELECT COUNT(*) FROM contents", [], |r| r.get(0))
+            .unwrap();
+
+        // Cold upgrade from v114 through v115..v134 must succeed without missing-column errors.
+        migration::run(&db, &combined_all_migrations()).unwrap();
+
+        let (synced_spec_cid, synced_spec_sha, synced_payload_size): (i64, String, i64) = db
+            .query_row(
+                "SELECT r.spec_content_id, c.content_sha256, c.payload_size
+                 FROM agent_run_specs r JOIN contents c ON c.id = r.spec_content_id
+                 WHERE r.run = ?1",
+                [run.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_ne!(synced_spec_cid, old_spec_cid);
+        assert_ne!(synced_spec_sha, old_spec_sha);
+        assert!(synced_payload_size > 0);
+        let contents_after: i64 = db
+            .query_row("SELECT COUNT(*) FROM contents", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            contents_after > contents_before,
+            "migrate_archives_v115 must have inserted the brand-new RunSpec digest into hot contents"
+        );
+
+        let fk_violations: i64 = db
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0);
+
+        crate::cold_archive::thaw_archive_for_test(&db, &owner_json, session).unwrap();
+        let thawed_spec_bytes = maka_event_log::content::read(&db, &synced_spec_sha)
+            .unwrap()
+            .expect("migrated RunSpec must be readable after thaw");
+        let thawed_spec: Value = serde_json::from_slice(&thawed_spec_bytes).unwrap();
+        let new_input_sha = thawed_spec["input"]["digest"].as_str().unwrap();
+        let thawed_input_bytes = maka_event_log::content::read(&db, new_input_sha)
+            .unwrap()
+            .expect("migrated RunInput must be readable after thaw");
+        let thawed_input_str = String::from_utf8(thawed_input_bytes).unwrap();
+        assert!(thawed_input_str.contains("baka_worker"));
+        assert!(!thawed_input_str.contains("bot_worker"));
     }
 }

@@ -123,7 +123,7 @@ fn migrate_session_registrations(c: &Connection) -> Result<(), StoreError> {
         for (session, artifact, old_body_id, raw_bytes) in rows {
             let mut reg: crate::artifacts::Registration = serde_json::from_slice(&raw_bytes)?;
             if normalize_media_kind(&mut reg.record) {
-                let new_body_id = ContentBlob::json(&reg)?.store(c)?;
+                let new_body_id = ContentBlob::json(&reg)?.store_v94_to_v133(c)?;
                 update.execute(params![new_body_id, session, artifact])?;
                 if new_body_id != old_body_id {
                     release.execute(params![old_body_id])?;
@@ -150,7 +150,8 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         let pre_v96: Vec<_> = maka_event_log::ROOT_MIGRATIONS
             .iter()
-            .chain(crate::MIGRATIONS.iter().filter(|m| m.version < 96))
+            .chain(crate::MIGRATIONS.iter())
+            .filter(|m| m.version < 96)
             .copied()
             .collect();
         migration::run(&c, &pre_v96).unwrap();
@@ -164,7 +165,7 @@ mod tests {
         let payload = ContentBlob::new(vec![
             b'R', b'I', b'F', b'F', 36, 0, 0, 0, b'W', b'A', b'V', b'E', b'f', b'm', b't', b' ',
         ]);
-        let payload_id = payload.store(&c).unwrap();
+        let payload_id = payload.store_v94_to_v133(&c).unwrap();
         let payload_ref: ContentRef = payload.reference().clone();
 
         let legacy_audio = PublishedArtifact {
@@ -190,7 +191,7 @@ mod tests {
             "record": legacy_audio,
         });
         let old_body = ContentBlob::json(&legacy_reg).unwrap();
-        let old_body_id = old_body.store(&c).unwrap();
+        let old_body_id = old_body.store_v94_to_v133(&c).unwrap();
 
         c.execute(
             "INSERT INTO agent_session_artifact_registrations(session, artifact, owner, operation, body_content_id, content_id, provenance_content_id)

@@ -450,7 +450,7 @@ mod tests {
 
         let mut db = database();
         db.execute_batch(
-            "INSERT INTO contents(content_sha256,payload) VALUES('fixture',x'7B7D');
+            "INSERT INTO contents(content_sha256,payload,payload_size) VALUES('fixture',x'7B7D',2);
              INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id)
                 SELECT 'source',1,'owner','baka',id FROM contents WHERE content_sha256='fixture'
                 UNION ALL SELECT 'successor',1,'owner','baka',id FROM contents WHERE content_sha256='fixture';

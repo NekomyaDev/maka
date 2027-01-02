@@ -177,7 +177,8 @@ const SEEKABLE_FOOTER_SIZE: usize = 9;
 const SEEK_ENTRY_SIZE: usize = 8;
 const MAX_SEEKABLE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-const INSERT: &str = "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes) VALUES(?1,?2,?3,?4) ON CONFLICT(content_sha256) DO NOTHING RETURNING id";
+const INSERT: &str = "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes,payload_size) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(content_sha256) DO NOTHING RETURNING id";
+const INSERT_PRE_V134_INLINE: &str = "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes) VALUES(?1,?2,?3,?4) ON CONFLICT(content_sha256) DO NOTHING RETURNING id";
 const READ_ID: &str = "SELECT id FROM contents WHERE content_sha256=?";
 
 thread_local! {
@@ -1196,53 +1197,187 @@ pub(crate) fn insert_encoded(
     encoding: i64,
     logical_bytes: Option<i64>,
 ) -> Result<i64, StoreError> {
+    let payload_size = i64::try_from(payload.len())
+        .map_err(|_| StoreError::InvalidTransition("content byte length overflow".into()))?;
     if is_loose_eligible(payload.len(), encoding, logical_bytes) {
-        match connection.prepare_cached(
-            "INSERT INTO loose_contents(payload, inner_encoding) VALUES (?1, ?2) RETURNING id",
-        ) {
-            Ok(mut loose_stmt) => {
-                let logical = match logical_bytes {
-                    Some(n) => n,
-                    None => i64::try_from(payload.len()).map_err(|_| {
-                        StoreError::InvalidTransition("content byte length overflow".into())
-                    })?,
-                };
-                let loose_id: i64 =
-                    loose_stmt.query_row(params![payload, encoding], |row| row.get(0))?;
-                let ptr = loose_id.to_le_bytes();
-                let inserted: Option<i64> = connection
-                    .prepare_cached(
-                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, loose_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(content_sha256) DO NOTHING
-                         RETURNING id",
-                    )?
-                    .query_row(
-                        params![digest, ptr.as_slice(), ENCODING_LOOSE, logical, loose_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if let Some(id) = inserted {
-                    return Ok(id);
-                }
-                connection
-                    .prepare_cached("DELETE FROM loose_contents WHERE id = ?1")?
-                    .execute([loose_id])?;
-                return Ok(connection
-                    .prepare_cached(READ_ID)?
-                    .query_row([digest], |row| row.get(0))?);
-            }
-            // Pre-v94 historical migrations (e.g. v82/v85) invoke content::put before v94 runs.
-            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-                if msg.contains("loose_contents") => {}
-            Err(err) => return Err(err.into()),
+        let logical = logical_bytes.unwrap_or(payload_size);
+        let loose_id: i64 = connection
+            .prepare_cached(
+                "INSERT INTO loose_contents(payload, inner_encoding) VALUES (?1, ?2) RETURNING id",
+            )?
+            .query_row(params![payload, encoding], |row| row.get(0))?;
+        let ptr = loose_id.to_le_bytes();
+        let inserted: Option<i64> = connection
+            .prepare_cached(
+                "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, payload_size, loose_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(content_sha256) DO NOTHING
+                 RETURNING id",
+            )?
+            .query_row(
+                params![
+                    digest,
+                    ptr.as_slice(),
+                    ENCODING_LOOSE,
+                    logical,
+                    payload_size,
+                    loose_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = inserted {
+            return Ok(id);
         }
+        connection
+            .prepare_cached("DELETE FROM loose_contents WHERE id = ?1")?
+            .execute([loose_id])?;
+        return Ok(connection
+            .prepare_cached(READ_ID)?
+            .query_row([digest], |row| row.get(0))?);
+    }
+    if let Some(id) = connection
+        .prepare_cached(INSERT)?
+        .query_row(
+            params![digest, payload, encoding, logical_bytes, payload_size],
+            |row| row.get(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
     }
     Ok(connection
-        .prepare_cached(INSERT)?
+        .prepare_cached(READ_ID)?
+        .query_row([digest], |row| row.get(0))?)
+}
+
+/// Historical content insertion for migrations running on schema v63..=v93
+/// (before v94 adds loose_contents and before v134 adds payload_size).
+pub fn put_pre_v94(
+    connection: &rusqlite::Connection,
+    digest: &str,
+    bytes: &[u8],
+) -> Result<i64, StoreError> {
+    if let Some(id) = connection
+        .prepare_cached(READ_ID)?
+        .query_row([digest], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    let EncodedContent {
+        payload: stored,
+        encoding,
+        logical_bytes,
+    } = encode(bytes)?;
+    insert_encoded_pre_v94(connection, digest, stored.as_ref(), encoding, logical_bytes)
+}
+
+fn insert_encoded_pre_v94(
+    connection: &rusqlite::Connection,
+    digest: &str,
+    payload: &[u8],
+    encoding: i64,
+    logical_bytes: Option<i64>,
+) -> Result<i64, StoreError> {
+    if let Some(id) = connection
+        .prepare_cached(INSERT_PRE_V134_INLINE)?
         .query_row(params![digest, payload, encoding, logical_bytes], |row| {
             row.get(0)
-        })?)
+        })
+        .optional()?
+    {
+        return Ok(id);
+    }
+    Ok(connection
+        .prepare_cached(READ_ID)?
+        .query_row([digest], |row| row.get(0))?)
+}
+
+/// Historical content insertion for migrations running on schema v94..=v133
+/// (preserves v94 loose_contents shunting to prevent B-tree leaf slack, omits v134 payload_size).
+pub(crate) fn insert_encoded_v94_to_v133(
+    connection: &rusqlite::Connection,
+    digest: &str,
+    payload: &[u8],
+    encoding: i64,
+    logical_bytes: Option<i64>,
+) -> Result<i64, StoreError> {
+    if is_loose_eligible(payload.len(), encoding, logical_bytes) {
+        let logical = match logical_bytes {
+            Some(n) => n,
+            None => i64::try_from(payload.len()).map_err(|_| {
+                StoreError::InvalidTransition("content byte length overflow".into())
+            })?,
+        };
+        let loose_id: i64 = connection
+            .prepare_cached(
+                "INSERT INTO loose_contents(payload, inner_encoding) VALUES (?1, ?2) RETURNING id",
+            )?
+            .query_row(params![payload, encoding], |row| row.get(0))?;
+        let ptr = loose_id.to_le_bytes();
+        let inserted: Option<i64> = connection
+            .prepare_cached(
+                "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, loose_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(content_sha256) DO NOTHING
+                 RETURNING id",
+            )?
+            .query_row(
+                params![digest, ptr.as_slice(), ENCODING_LOOSE, logical, loose_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = inserted {
+            return Ok(id);
+        }
+        connection
+            .prepare_cached("DELETE FROM loose_contents WHERE id = ?1")?
+            .execute([loose_id])?;
+        return Ok(connection
+            .prepare_cached(READ_ID)?
+            .query_row([digest], |row| row.get(0))?);
+    }
+    insert_encoded_pre_v94(connection, digest, payload, encoding, logical_bytes)
+}
+
+/// Historical content insertion for migrations running on schema v94..=v133.
+pub fn put_v94_to_v133(
+    connection: &rusqlite::Connection,
+    digest: &str,
+    bytes: &[u8],
+) -> Result<i64, StoreError> {
+    if let Some(id) = connection
+        .prepare_cached(READ_ID)?
+        .query_row([digest], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    let EncodedContent {
+        payload: stored,
+        encoding,
+        logical_bytes,
+    } = encode(bytes)?;
+    insert_encoded_v94_to_v133(connection, digest, stored.as_ref(), encoding, logical_bytes)
+}
+
+/// Historical pre-encoded content insertion for migrations running on schema v94..=v133.
+pub fn put_encoded_v94_to_v133(
+    connection: &rusqlite::Connection,
+    digest: &str,
+    payload: &[u8],
+    encoding: i64,
+    logical_bytes: Option<i64>,
+) -> Result<i64, StoreError> {
+    if let Some(id) = connection
+        .prepare_cached(READ_ID)?
+        .query_row([digest], |row| row.get(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+    insert_encoded_v94_to_v133(connection, digest, payload, encoding, logical_bytes)
 }
 
 /// Trusted native SQL content insertion; the domain owns the durable reference.
@@ -2402,14 +2537,18 @@ pub(crate) fn apply_recompressed_batch(
         } => {
             let mut update = tx.prepare_cached(
                 "UPDATE contents
-                 SET payload = ?1, encoding = ?2, logical_bytes = ?3
-                 WHERE id = ?4 AND content_sha256 = ?5 AND encoding = 0",
+                 SET payload = ?1, encoding = ?2, logical_bytes = ?3, payload_size = ?4
+                 WHERE id = ?5 AND content_sha256 = ?6 AND encoding = 0",
             )?;
             for row in updates {
+                let payload_size = i64::try_from(row.payload.len()).map_err(|_| {
+                    StoreError::InvalidTransition("recompressed payload exceeds i64".into())
+                })?;
                 let changed = update.execute(params![
                     row.payload,
                     row.encoding,
                     row.logical_bytes,
+                    payload_size,
                     row.id,
                     row.content_sha256,
                 ])?;
@@ -2438,7 +2577,7 @@ pub(crate) fn apply_recompressed_batch(
                 let changed = tx
                     .prepare_cached(
                         "UPDATE contents
-                         SET payload = zeroblob(?1), encoding = ?2, logical_bytes = ?3
+                         SET payload = zeroblob(?1), encoding = ?2, logical_bytes = ?3, payload_size = ?1
                          WHERE id = ?4 AND content_sha256 = ?5 AND encoding = 0",
                     )?
                     .execute(params![
@@ -2522,5 +2661,6 @@ pub fn recompress_legacy_batch(
 mod stream;
 pub use stream::{
     PreparedStreamBatch, PreparedStreamContent, prepare_stream, prepare_stream_raw,
-    put_prepared_stream, put_stream, write_seekable_if_smaller,
+    put_prepared_stream, put_prepared_stream_v94_to_v133, put_stream, put_stream_v94_to_v133,
+    write_seekable_if_smaller,
 };

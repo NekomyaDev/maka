@@ -496,6 +496,34 @@ pub fn put_prepared_stream(
     connection: &Connection,
     prepared: &mut PreparedStreamContent,
 ) -> Result<i64, StoreError> {
+    put_prepared_stream_with_schema(connection, prepared, true)
+}
+
+/// Stream content insertion for historical migrations on schema v94..=v133.
+/// Preserves v94 loose_contents shunting for inline pack-eligible payloads and omits payload_size.
+pub fn put_prepared_stream_v94_to_v133(
+    connection: &Connection,
+    prepared: &mut PreparedStreamContent,
+) -> Result<i64, StoreError> {
+    put_prepared_stream_with_schema(connection, prepared, false)
+}
+
+/// Streaming content insertion for historical migrations on schema v94..=v133.
+pub fn put_stream_v94_to_v133(
+    connection: &Connection,
+    digest: &str,
+    size: u64,
+    reader: &mut dyn Read,
+) -> Result<i64, StoreError> {
+    let mut prepared = prepare_stream(digest, size, reader)?;
+    put_prepared_stream_v94_to_v133(connection, &mut prepared)
+}
+
+fn put_prepared_stream_with_schema(
+    connection: &Connection,
+    prepared: &mut PreparedStreamContent,
+    v132_schema: bool,
+) -> Result<i64, StoreError> {
     let existing: Option<(i64, i64)> = connection
         .prepare_cached(
             "SELECT id, COALESCE(logical_bytes, length(payload)) FROM contents WHERE content_sha256=?",
@@ -516,13 +544,25 @@ pub fn put_prepared_stream(
             bytes,
             encoding,
             logical_bytes,
-        } => super::insert_encoded(
-            connection,
-            &prepared.digest,
-            bytes.as_slice(),
-            *encoding,
-            *logical_bytes,
-        ),
+        } => {
+            if v132_schema {
+                super::insert_encoded(
+                    connection,
+                    &prepared.digest,
+                    bytes.as_slice(),
+                    *encoding,
+                    *logical_bytes,
+                )
+            } else {
+                super::insert_encoded_v94_to_v133(
+                    connection,
+                    &prepared.digest,
+                    bytes.as_slice(),
+                    *encoding,
+                    *logical_bytes,
+                )
+            }
+        }
         PreparedPayload::Staged {
             sink,
             encoding,
@@ -533,14 +573,15 @@ pub fn put_prepared_stream(
                     "staged content exceeds SQLite incremental Blob length limit".into(),
                 )
             })?;
-            let id = connection
-                .prepare_cached(
-                    "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes) VALUES(?1,zeroblob(?2),?3,?4) RETURNING id",
-                )?
-                .query_row(
-                    params![&prepared.digest, stored_size, *encoding, *logical_bytes],
-                    |row| row.get(0),
-                )?;
+            let insert_sql = if v132_schema {
+                "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes,payload_size) VALUES(?1,zeroblob(?2),?3,?4,?2) RETURNING id"
+            } else {
+                "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes) VALUES(?1,zeroblob(?2),?3,?4) RETURNING id"
+            };
+            let id = connection.prepare_cached(insert_sql)?.query_row(
+                params![&prepared.digest, stored_size, *encoding, *logical_bytes],
+                |row| row.get(0),
+            )?;
             let mut blob = connection.blob_open("main", "contents", "payload", id, false)?;
             let write_result = sink.write_to_blob(&mut blob).map(|()| id);
             match (write_result, blob.close()) {
@@ -697,7 +738,7 @@ impl PreparedStreamBatch {
                 })?;
                 let id = connection
                     .prepare_cached(
-                        "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes) VALUES(?1,zeroblob(?2),?3,?4) RETURNING id",
+                        "INSERT INTO contents(content_sha256,payload,encoding,logical_bytes,payload_size) VALUES(?1,zeroblob(?2),?3,?4,?2) RETURNING id",
                     )?
                     .query_row(
                         params![&entry.digest, stored_size, entry.encoding, entry.logical_bytes],

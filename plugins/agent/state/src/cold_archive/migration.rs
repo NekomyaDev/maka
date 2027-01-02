@@ -73,7 +73,7 @@ pub(super) fn legacy(
         let mut source = r.by_ref().take(len);
         if restore {
             let mut stream = content::prepare_stream(sha, len, &mut source)?;
-            ids.push(content::put_prepared_stream(c, &mut stream)?);
+            ids.push(content::put_prepared_stream_v94_to_v133(c, &mut stream)?);
         } else {
             std::io::copy(&mut source, &mut std::io::sink())?;
         }

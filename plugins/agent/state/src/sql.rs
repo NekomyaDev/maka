@@ -220,10 +220,16 @@ fn pin_cached(
 ) -> Result<(), StoreError> {
     pin_id(c, run, content_id_cached(c, batch, reference)?)
 }
-fn insert_blobs(c: &Connection, blobs: &[ContentBlob]) -> Result<BatchBlobs, StoreError> {
+type BlobWriter = fn(&Connection, &ContentBlob) -> Result<i64, StoreError>;
+
+fn insert_blobs_with(
+    c: &Connection,
+    blobs: &[ContentBlob],
+    write_blob: BlobWriter,
+) -> Result<BatchBlobs, StoreError> {
     let mut inserted = HashMap::with_capacity(blobs.len());
     for blob in blobs {
-        let id = put(c, blob)?;
+        let id = write_blob(c, blob)?;
         let raw = blob.memory_arc();
         inserted.insert(
             blob.reference.digest.clone(),
@@ -231,6 +237,10 @@ fn insert_blobs(c: &Connection, blobs: &[ContentBlob]) -> Result<BatchBlobs, Sto
         );
     }
     Ok(inserted)
+}
+
+fn insert_blobs(c: &Connection, blobs: &[ContentBlob]) -> Result<BatchBlobs, StoreError> {
+    insert_blobs_with(c, blobs, put)
 }
 pub(super) fn decode<T: DeserializeOwned>(
     c: &Connection,
@@ -1847,6 +1857,7 @@ fn record_known(
         >,
     >,
     history_cursor: &mut Option<crate::session_history::HistoryBatchCursor>,
+    write_blob: BlobWriter,
 ) -> Result<u64, StoreError> {
     let owned_body;
     let body = match precomputed {
@@ -1856,7 +1867,7 @@ fn record_known(
             &owned_body
         }
     };
-    let id = put(c, body)?;
+    let id = write_blob(c, body)?;
     c.prepare_cached("INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)")?.execute(params![fact.id.to_string(),fact.run.to_string(),signed(fact.revision)?,fact.schema_version,fact.at.0,id])?;
     let sequence = u64::try_from(c.last_insert_rowid())
         .map_err(|_| invalid("canonical fact sequence exceeds u64"))?;
@@ -2167,6 +2178,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         Some(&view.attempts),
         Some(&view.cells),
         &mut history_cursor,
+        put,
     )?;
     crate::artifacts::admit(c, view.run, &view.spec, recorded.id)?;
     crate::session_history::index_retained_known(
@@ -2233,6 +2245,44 @@ pub(crate) fn append(
     material: AppendMaterial<'_>,
     mode: &Mode,
     steering: Option<&crate::queue::Consume>,
+) -> Result<Prepared<Commit>, StoreError> {
+    append_with(c, run, expected, changes, material, mode, steering, put)
+}
+
+pub(crate) fn append_v94_to_v133(
+    c: &Connection,
+    run: RunId,
+    expected: Option<Head>,
+    changes: &[Change],
+    material: AppendMaterial<'_>,
+    mode: &Mode,
+    steering: Option<&crate::queue::Consume>,
+) -> Result<Prepared<Commit>, StoreError> {
+    append_with(
+        c,
+        run,
+        expected,
+        changes,
+        material,
+        mode,
+        steering,
+        |conn, blob| blob.store_v94_to_v133(conn),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal append helper threads explicit content writer so historical migrations stay isolated from post-v134 columns"
+)]
+fn append_with(
+    c: &Connection,
+    run: RunId,
+    expected: Option<Head>,
+    changes: &[Change],
+    material: AppendMaterial<'_>,
+    mode: &Mode,
+    steering: Option<&crate::queue::Consume>,
+    write_blob: BlobWriter,
 ) -> Result<Prepared<Commit>, StoreError> {
     let AppendMaterial {
         contents,
@@ -2442,6 +2492,7 @@ pub(crate) fn append(
         },
         steering,
         crate::cells::CellApprovalValidation::Check,
+        write_blob,
     )?;
     if material_released {
         notification = notification.combine(Notification::MATERIAL_RELEASED);
@@ -2654,6 +2705,7 @@ pub(crate) fn append_cell_child_admission(
         material,
         None,
         crate::cells::CellApprovalValidation::AlreadyVerified,
+        put,
     )?;
     Ok((
         crate::store::CellChildAdmissionOutcome::Committed(commit),
@@ -2674,13 +2726,14 @@ fn commit_changes(
     material: AppendMaterial<'_>,
     steering: Option<&crate::queue::Consume>,
     cell_approval_validation: crate::cells::CellApprovalValidation,
+    write_blob: BlobWriter,
 ) -> Result<(Commit, bool), StoreError> {
     let AppendMaterial {
         contents,
         precomputed_facts,
         artifacts,
     } = material;
-    let batch_blobs = insert_blobs(c, contents)?;
+    let batch_blobs = insert_blobs_with(c, contents, write_blob)?;
     let owner_json = serde_json::to_string(&view.spec.owner)?;
     let mut facts = Vec::with_capacity(changes.len());
     let mut sequences = Vec::with_capacity(changes.len());
@@ -2840,6 +2893,7 @@ fn commit_changes(
             Some(&view.attempts),
             Some(&view.cells),
             &mut history_cursor,
+            write_blob,
         )?;
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
@@ -3799,7 +3853,7 @@ mod external_steering_index {
         db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
         let content = |digest: &str, bytes: i64| -> i64 {
             db.query_row(
-                "INSERT INTO contents(content_sha256,payload) VALUES(?1,zeroblob(?2)) RETURNING id",
+                "INSERT INTO contents(content_sha256,payload,payload_size) VALUES(?1,zeroblob(?2),?2) RETURNING id",
                 params![digest, bytes],
                 |row| row.get(0),
             )

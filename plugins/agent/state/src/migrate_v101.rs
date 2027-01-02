@@ -182,7 +182,7 @@ fn queue(c: &Connection) -> Result<(), StoreError> {
             let allowed = tools(event.pointer_mut("/edit/request/spec/allowedTools"));
             let required = tools(event.pointer_mut("/edit/request/requiredTools"));
             if allowed || required {
-                let id = ContentBlob::json(&event)?.store(c)?;
+                let id = ContentBlob::json(&event)?.store_v94_to_v133(c)?;
                 c.execute("UPDATE agent_queue_events SET body_content_id=? WHERE session=? AND revision=?",
                     params![id,session,row.get::<_,i64>(0)?])?;
                 c.execute(
@@ -337,7 +337,7 @@ fn observe(c: &Connection, reference: RecoveryRef, correlation: &Value) -> Resul
             at,
         ));
     }
-    sql::append(
+    sql::append_v94_to_v133(
         c,
         run,
         None,

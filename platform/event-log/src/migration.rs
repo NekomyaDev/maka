@@ -117,6 +117,12 @@ pub fn run_with_progress(
             let pending = plan_pending(conn, migrations, true)?;
             let total = pending.len();
             for (completed, (migration, digest)) in pending.into_iter().enumerate() {
+                if requires_foreign_keys_disabled(migration.sql) && foreign_keys_enabled(conn)? {
+                    return Err(StoreError::Migration(format!(
+                        "migration {} requires PRAGMA foreign_keys = OFF outside an active transaction",
+                        migration.version
+                    )));
+                }
                 on_progress(&MigrationProgress {
                     completed,
                     total,
@@ -138,12 +144,109 @@ pub fn run_with_progress(
             version: migration.version,
             description: migration.description,
         });
-        run_in_immediate_transaction(connection, |conn| {
+        // SQLite ignores PRAGMA foreign_keys = OFF inside a transaction, so migrations
+        // rebuilding parent tables toggle it around the transaction boundary.
+        let fk_guard = if requires_foreign_keys_disabled(migration.sql) {
+            Some(ForeignKeysOffGuard::enter(connection)?)
+        } else {
+            None
+        };
+        let result = run_in_immediate_transaction(connection, |conn| {
             conn.execute_batch(CREATE_LEDGER_SQL)?;
             apply_one(conn, &migration, &digest)
-        })?;
+        });
+        if let Some(guard) = fk_guard {
+            match (result, guard.restore()) {
+                (Ok(()), Ok(())) => {}
+                (Err(err), Ok(())) => return Err(err),
+                (Ok(()), Err(restore_err)) => return Err(restore_err),
+                (Err(err), Err(restore_err)) => {
+                    return Err(StoreError::Migration(format!(
+                        "{err}; restoring PRAGMA foreign_keys failed: {restore_err}"
+                    )));
+                }
+            }
+        } else {
+            result?;
+        }
     }
     Ok(())
+}
+
+fn foreign_keys_enabled(connection: &Connection) -> Result<bool, StoreError> {
+    Ok(connection.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))? != 0)
+}
+
+fn requires_foreign_keys_disabled(sql: &str) -> bool {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.find('\n').map_or("", |idx| &after[idx + 1..]);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.find("*/").map_or("", |idx| &after[idx + 2..]);
+        } else {
+            break;
+        }
+    }
+    let Some((first_stmt, _)) = rest.split_once(';') else {
+        return false;
+    };
+    let mut normalized = String::with_capacity(first_stmt.len());
+    for ch in first_stmt.chars() {
+        if ch == '=' {
+            normalized.push(' ');
+            normalized.push('=');
+            normalized.push(' ');
+        } else {
+            normalized.push(ch);
+        }
+    }
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    tokens.len() == 4
+        && tokens[0].eq_ignore_ascii_case("PRAGMA")
+        && tokens[1].eq_ignore_ascii_case("foreign_keys")
+        && tokens[2] == "="
+        && (tokens[3].eq_ignore_ascii_case("OFF") || tokens[3] == "0")
+}
+
+struct ForeignKeysOffGuard<'a> {
+    connection: &'a Connection,
+    restore_on_drop: bool,
+}
+
+impl<'a> ForeignKeysOffGuard<'a> {
+    fn enter(connection: &'a Connection) -> Result<Self, StoreError> {
+        let was_enabled = foreign_keys_enabled(connection)?;
+        if was_enabled {
+            connection.execute_batch("PRAGMA foreign_keys = OFF")?;
+        }
+        Ok(Self {
+            connection,
+            restore_on_drop: was_enabled,
+        })
+    }
+
+    fn restore(mut self) -> Result<(), StoreError> {
+        self.connection
+            .execute_batch("PRAGMA legacy_alter_table = OFF")?;
+        if self.restore_on_drop {
+            self.restore_on_drop = false;
+            self.connection.execute_batch("PRAGMA foreign_keys = ON")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ForeignKeysOffGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .connection
+            .execute_batch("PRAGMA legacy_alter_table = OFF");
+        if self.restore_on_drop {
+            let _ = self.connection.execute_batch("PRAGMA foreign_keys = ON");
+        }
+    }
 }
 
 fn run_in_savepoint<T>(
@@ -628,5 +731,57 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, [1, 2, 3]);
+    }
+
+    #[test]
+    fn toggles_foreign_keys_off_outside_transaction_and_restores_on_commit_or_rollback() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
+        let v1 = Migration::sql(
+            1,
+            "parent and child",
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY, val TEXT);
+             CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id) ON DELETE CASCADE);
+             INSERT INTO parent VALUES (1, 'keep');
+             INSERT INTO child VALUES (10, 1);",
+        );
+        let v2_rebuild = Migration::sql(
+            2,
+            "rebuild parent",
+            "-- license header
+             /* block comment */
+             PRAGMA foreign_keys = OFF;
+             CREATE TABLE parent_new(id INTEGER PRIMARY KEY, tag INTEGER NOT NULL DEFAULT 0, val TEXT);
+             INSERT INTO parent_new(id, val) SELECT id, val FROM parent;
+             DROP TABLE parent;
+             ALTER TABLE parent_new RENAME TO parent;",
+        );
+        run(&connection, &[v1, v2_rebuild]).unwrap();
+        assert!(foreign_keys_enabled(&connection).unwrap());
+        let child_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM child WHERE parent_id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(child_count, 1);
+
+        // Failing migration also restores PRAGMA foreign_keys = ON.
+        let v3_fail = Migration::sql(
+            3,
+            "broken rebuild",
+            "PRAGMA foreign_keys = OFF; SELECT * FROM missing_table;",
+        );
+        assert!(run(&connection, &[v1, v2_rebuild, v3_fail]).is_err());
+        assert!(foreign_keys_enabled(&connection).unwrap());
+
+        // Inside an active transaction with foreign_keys = ON, refuse loudly.
+        let tx_conn = Connection::open_in_memory().unwrap();
+        tx_conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let tx = Transaction::new_unchecked(&tx_conn, TransactionBehavior::Immediate).unwrap();
+        let err = run(&tx, &[v1, v2_rebuild]).unwrap_err();
+        assert!(matches!(err, StoreError::Migration(_)), "{err:?}");
+        tx.rollback().unwrap();
     }
 }

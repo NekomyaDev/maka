@@ -78,6 +78,10 @@
         "version": 132,
         "sha384": "ad4bbb28afb9d605c85d497eb2a876e85dbacfa83343420295a552892638194cf62aa1d9e6c40d6c07ef07f06287acbd"
       },
+      "platform/event-log/migrations/0134_contents_layout_drop_payload_sizes.sql": {
+        "version": 134,
+        "sha384": "dbdd0c4f8edbb66c5c51b9296ad685030d6c8a6e79b7af9994cde1979b02b3995402ad8ac1eaf0f2ead64375e528d89f"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"

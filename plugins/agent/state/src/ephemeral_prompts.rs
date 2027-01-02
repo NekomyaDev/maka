@@ -370,8 +370,8 @@ mod tests {
 
         let insert_content = |digest: &str, payload: &[u8]| -> i64 {
             db.query_row(
-                "INSERT INTO contents(content_sha256, payload) VALUES(?1, ?2) RETURNING id",
-                params![digest, payload],
+                "INSERT INTO contents(content_sha256, payload, payload_size) VALUES(?1, ?2, ?3) RETURNING id",
+                params![digest, payload, payload.len() as i64],
                 |row| row.get(0),
             )
             .unwrap()

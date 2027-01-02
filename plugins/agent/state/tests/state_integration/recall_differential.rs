@@ -1202,7 +1202,7 @@ async fn upgrade_mixed_blocks(blocks_per_run: usize) -> (Fixture, Connection) {
         .join(maka_event_log::root::ROOT_DATABASE);
     Connection::open(&db)
         .unwrap()
-        .execute_batch("ALTER TABLE agent_runs ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0")
+        .execute_batch("ALTER TABLE agent_runs ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0; ALTER TABLE contents ADD COLUMN payload_size INTEGER;")
         .unwrap();
     fx.create_session("ma_mixed", 1000).await;
     let turns = [("alpha", "dialog alpha"), ("bravo", "dialog bravo")];

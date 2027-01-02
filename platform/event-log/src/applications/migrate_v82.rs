@@ -356,7 +356,7 @@ fn persist_upgraded_baselines(
             "sha256:{}",
             hex::encode(Sha256::digest(&entry.metadata_bytes))
         );
-        let meta_content_id = crate::content::put(c, &digest, &entry.metadata_bytes)?;
+        let meta_content_id = crate::content::put_pre_v94(c, &digest, &entry.metadata_bytes)?;
         insert_file.execute(params![
             BASELINE_ID,
             &entry.new_rev,
@@ -662,50 +662,36 @@ mod tests {
         .unwrap();
         let old_rev = legacy_pkg.digest().to_owned();
         let deployment = Uuid::new_v4();
-        let source = store
-            .commit_application(
-                deployment,
-                0,
-                serde_json::from_value(json!({
-                    "base": {
-                        "package": legacy_pkg.application_ref(),
-                        "parameters": {},
-                        "overrides": []
-                    },
-                    "instances": {}
-                }))
-                .unwrap(),
-                vec![],
-                vec![legacy_pkg.clone()],
-            )
-            .await
-            .unwrap();
-        store
-            .select_committed_application_launch(
-                source,
-                json!({
-                    "kind": "public_host",
-                    "endpoints": {
-                        "agent": {
-                            "consumer": ["00000000-0000-0000-0000-000000000001"],
-                            "import": "agent",
-                            "grant": { "methods": ["create"], "recovery": true }
-                        }
-                    },
-                    "native": [{
-                        "origin": ["00000000-0000-0000-0000-000000000001"],
-                        "consumer": ["00000000-0000-0000-0000-000000000001"],
-                        "provider": ["00000000-0000-0000-0000-000000000002"],
-                        "export": "skills",
-                        "methods": ["search"],
-                        "recovery": false
-                    }],
-                    "productMethods": ["agent"]
-                }),
-            )
-            .await
-            .unwrap();
-
+        let deployment_str = deployment.to_string();
+        let input_json = serde_json::to_string(&json!({
+            "base": {
+                "package": legacy_pkg.application_ref(),
+                "parameters": {},
+                "overrides": []
+            },
+            "instances": {}
+        }))
+        .unwrap();
+        let launch_json = serde_json::to_string(&json!({
+            "kind": "public_host",
+            "endpoints": {
+                "agent": {
+                    "consumer": ["00000000-0000-0000-0000-000000000001"],
+                    "import": "agent",
+                    "grant": { "methods": ["create"], "recovery": true }
+                }
+            },
+            "native": [{
+                "origin": ["00000000-0000-0000-0000-000000000001"],
+                "consumer": ["00000000-0000-0000-0000-000000000001"],
+                "provider": ["00000000-0000-0000-0000-000000000002"],
+                "export": "skills",
+                "methods": ["search"],
+                "recovery": false
+            }],
+            "productMethods": ["agent"]
+        }))
+        .unwrap();
         let pending_json = json!({
             "expected_revision": 1,
             "input": {
@@ -739,10 +725,41 @@ mod tests {
             let conn =
                 rusqlite::Connection::open(root.canonical_path().join(crate::root::ROOT_DATABASE))
                     .unwrap();
+            crate::content::register_sql_functions(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO application_sources(deployment, revision, input_json, remote_exports_json) VALUES (?1, 1, ?2, '[]')",
+                params![&deployment_str, &input_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO application_deployments(id, revision) VALUES (?1, 1)",
+                params![&deployment_str],
+            )
+            .unwrap();
+            let pkg_id = &legacy_pkg.manifest().id;
+            conn.execute(
+                "INSERT INTO application_packages(id, revision) VALUES (?1, ?2)",
+                params![pkg_id, &old_rev],
+            )
+            .unwrap();
+            for (path, bytes) in legacy_pkg.files() {
+                let digest = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+                let cid = crate::content::put_pre_v94(&conn, &digest, bytes).unwrap();
+                conn.execute(
+                    "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
+                    params![pkg_id, &old_rev, path, cid],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO application_source_packages(deployment, source_revision, id, revision) VALUES (?1, 1, ?2, ?3)",
+                params![&deployment_str, pkg_id, &old_rev],
+            )
+            .unwrap();
             let pending_bytes = serde_json::to_vec(&pending_json).unwrap();
             conn.execute(
-                "UPDATE application_launch SET pending = ?1 WHERE singleton = 1",
-                params![pending_bytes],
+                "INSERT INTO application_launch(singleton, deployment, configuration, pending) VALUES (1, ?1, ?2, ?3)",
+                params![&deployment_str, &launch_json, pending_bytes],
             )
             .unwrap();
         }

@@ -154,7 +154,28 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: Some(crate::content::register_sql_functions),
         data: Some(crate::applications::lifecycle::migrate_v132_application_operation_lifecycle),
     },
+    crate::migration::Migration::sql(
+        134,
+        "reorder contents columns, inline payload_size, and drop content_payload_sizes",
+        include_str!("../migrations/0134_contents_layout_drop_payload_sizes.sql"),
+    )
+    .with_configure(crate::content::register_sql_functions)
+    .with_data(verify_v134_contents_foreign_keys),
 ];
+
+fn verify_v134_contents_foreign_keys(connection: &SqliteConnection) -> Result<(), StoreError> {
+    let mut stmt = connection.prepare("PRAGMA foreign_key_check(contents)")?;
+    let mut rows = stmt.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        let rowid: i64 = row.get(1)?;
+        let parent: String = row.get(2)?;
+        return Err(StoreError::Migration(format!(
+            "v134 contents foreign key violation: {table} rowid={rowid} -> {parent}"
+        )));
+    }
+    Ok(())
+}
 
 /// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
 fn migrate_bot_watch_notified(connection: &SqliteConnection) -> Result<(), StoreError> {

@@ -1422,9 +1422,12 @@ fn migration_v86_rewrites_retired_not_your_worker_records_in_place() {
 
     let legacy_outcome =
         br#"{"kind":"success","value":{"kind":"not_your_worker","sessionId":"s1"}}"#;
-    let legacy_content_id =
-        maka_event_log::content::put(&conn, "sha256:legacy-not-your-worker", legacy_outcome)
-            .unwrap();
+    let legacy_content_id = maka_event_log::content::put_pre_v94(
+        &conn,
+        "sha256:legacy-not-your-worker",
+        legacy_outcome,
+    )
+    .unwrap();
     conn.execute(
         r#"INSERT INTO application_operations(deployment, namespace, operation, request_json, request_encoding, outcome_json, outcome_content_id)
          VALUES('d1', '["agent"]', 'op-send-1', ?1, 0, ?2, ?3)"#,
@@ -2237,7 +2240,7 @@ async fn migration_v87_archives_quiescent_former_baka_descendants_in_place() {
         // Seed schema_version=1 terminal runs with unsettled vs settled external publications
         // to prove v87 avoids live sql::load, skips unsettled rows, and archives settled ones.
         let spec_cid =
-            maka_event_log::content::put(&conn, "sha256:v87-legacy-spec", b"{}").unwrap();
+            maka_event_log::content::put_pre_v94(&conn, "sha256:v87-legacy-spec", b"{}").unwrap();
         for (run_id, session_id, fact_id, pub_id, task_id, body) in [
             (
                 "run-v1-pub-unsettled",

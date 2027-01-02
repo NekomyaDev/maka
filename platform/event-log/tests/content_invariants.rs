@@ -283,8 +283,8 @@ proptest! {
                 continue;
             }
             conn.execute(
-                "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes) VALUES(?1, ?2, 0, NULL)",
-                params![&digest, &payload],
+                "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, payload_size) VALUES(?1, ?2, 0, NULL, ?3)",
+                params![&digest, &payload, payload.len() as i64],
             )
             .expect("seed legacy raw row");
             expected.push((digest, payload));

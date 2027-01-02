@@ -977,10 +977,10 @@ impl Query for InspectAgentStorageFull {
         let mut sessions = SessionTable::new(&raw_sessions);
         let mut ledger = ChunkedContentLedger::default();
 
-        // 1. Load compressed payload sizes from the compact side table (~10 B/row, id-ordered)
-        //    into sparse 2048-ID chunks.
+        // 1. Load stored payload sizes from inline fixed-width contents metadata (placed ahead of
+        //    payload BLOB so leaf scans skip overflow chains) into sparse 2048-ID chunks.
         {
-            let mut stmt = conn.prepare("SELECT id, payload_bytes FROM content_payload_sizes")?;
+            let mut stmt = conn.prepare_cached("SELECT id, payload_size FROM contents")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
@@ -1254,9 +1254,10 @@ fn resolve_inserted_ref_cids(
     affected_imported_sessions: &mut HashSet<String>,
 ) {
     let single_cid = |sql: &str, out: &mut BTreeSet<i64>| {
-        if let Ok(Some(cid)) = conn
-            .query_row(sql, [rowid], |r| r.get::<_, Option<i64>>(0))
-            .optional()
+        if let Ok(mut stmt) = conn.prepare_cached(sql)
+            && let Ok(Some(cid)) = stmt
+                .query_row([rowid], |r| r.get::<_, Option<i64>>(0))
+                .optional()
             && let Some(cid) = cid
         {
             out.insert(cid);
@@ -1300,13 +1301,9 @@ fn resolve_inserted_ref_cids(
             if let Some(old_cid) = session_value_cids.get(&rowid).copied() {
                 affected_cids.insert(old_cid);
             }
-            if let Ok(Some(new_cid)) = conn
-                .query_row(
-                    "SELECT value_content_id FROM agent_session_values WHERE rowid = ?1",
-                    [rowid],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT value_content_id FROM agent_session_values WHERE rowid = ?1",
+            ) && let Ok(Some(new_cid)) = stmt.query_row([rowid], |r| r.get::<_, i64>(0)).optional()
             {
                 session_value_cids.insert(rowid, new_cid);
                 affected_cids.insert(new_cid);
@@ -1325,12 +1322,10 @@ fn resolve_inserted_ref_cids(
             single_cid("SELECT descriptor_content_id FROM agent_external_steering WHERE rowid = ?1", affected_cids);
         }
         StorageRefTable::AgentArtifacts => {
-            if let Ok(Some((sid, cid))) = conn
-                .query_row(
-                    "SELECT session, content_id FROM agent_artifacts WHERE rowid = ?1",
-                    [rowid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                )
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT session, content_id FROM agent_artifacts WHERE rowid = ?1",
+            ) && let Ok(Some((sid, cid))) = stmt
+                .query_row([rowid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .optional()
             {
                 affected_cids.insert(cid);
@@ -1338,13 +1333,13 @@ fn resolve_inserted_ref_cids(
             }
         }
         StorageRefTable::AgentSessionArtifactRegistrations => {
-            if let Ok(Some((body_cid, cid, prov_cid))) = conn
-                .query_row(
-                    "SELECT body_content_id, content_id, provenance_content_id
-                     FROM agent_session_artifact_registrations WHERE rowid = ?1",
-                    [rowid],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)),
-                )
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT body_content_id, content_id, provenance_content_id
+                 FROM agent_session_artifact_registrations WHERE rowid = ?1",
+            ) && let Ok(Some((body_cid, cid, prov_cid))) = stmt
+                .query_row([rowid], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))
+                })
                 .optional()
             {
                 affected_cids.insert(body_cid);
@@ -1355,12 +1350,10 @@ fn resolve_inserted_ref_cids(
             }
         }
         StorageRefTable::AgentHistorySnapshots => {
-            if let Ok(Some((sid, cid))) = conn
-                .query_row(
-                    "SELECT session, manifest_content_id FROM agent_history_snapshots WHERE rowid = ?1",
-                    [rowid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                )
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT session, manifest_content_id FROM agent_history_snapshots WHERE rowid = ?1",
+            ) && let Ok(Some((sid, cid))) = stmt
+                .query_row([rowid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .optional()
             {
                 affected_cids.insert(cid);
@@ -1368,12 +1361,10 @@ fn resolve_inserted_ref_cids(
             }
         }
         StorageRefTable::AgentHistorySnapshotImports => {
-            if let Ok(Some((sid, cid))) = conn
-                .query_row(
-                    "SELECT session, manifest_content_id FROM agent_history_snapshot_imports WHERE rowid = ?1",
-                    [rowid],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                )
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT session, manifest_content_id FROM agent_history_snapshot_imports WHERE rowid = ?1",
+            ) && let Ok(Some((sid, cid))) = stmt
+                .query_row([rowid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .optional()
             {
                 affected_cids.insert(cid);
@@ -1407,11 +1398,8 @@ fn recompute_single_cid(
     );
 
     let Some(payload_len) = conn
-        .query_row(
-            "SELECT payload_bytes FROM content_payload_sizes WHERE id = ?1",
-            [cid],
-            |r| r.get::<_, i64>(0),
-        )
+        .prepare_cached("SELECT payload_size FROM contents WHERE id = ?1")?
+        .query_row([cid], |r| r.get::<_, i64>(0))
         .optional()?
     else {
         // Content row was deleted: old contribution already subtracted above.
@@ -1426,12 +1414,13 @@ fn recompute_single_cid(
         "SELECT 1 FROM application_operations WHERE outcome_content_id = ?1 LIMIT 1",
         "SELECT 1 FROM agent_executor_profile_contents WHERE content_id = ?1 LIMIT 1",
     ] {
-        if conn
-            .query_row(sql, [cid], |r| r.get::<_, i64>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+        if let Ok(mut stmt) = conn.prepare_cached(sql)
+            && stmt
+                .query_row([cid], |r| r.get::<_, i64>(0))
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
         {
             tracker.ledger.mark_flag(cid, FLAG_EXTERNAL);
             break;
@@ -1469,7 +1458,7 @@ fn recompute_single_cid(
             false,
         ),
     ] {
-        if let Ok(mut stmt) = conn.prepare(sql)
+        if let Ok(mut stmt) = conn.prepare_cached(sql)
             && let Ok(mut rows) = stmt.query([cid])
         {
             while let Ok(Some(row)) = rows.next() {
@@ -1495,7 +1484,7 @@ fn recompute_single_cid(
         "SELECT session FROM agent_usage_aux_specs WHERE spec_content_id = ?1",
         "SELECT s.session FROM agent_usage_aux_events e JOIN agent_usage_aux_specs s ON s.request = e.request WHERE e.body_content_id = ?1",
     ] {
-        if let Ok(mut stmt) = conn.prepare(sql)
+        if let Ok(mut stmt) = conn.prepare_cached(sql)
             && let Ok(mut rows) = stmt.query([cid])
         {
             while let Ok(Some(row)) = rows.next() {
@@ -1509,7 +1498,7 @@ fn recompute_single_cid(
 
     // Resolve standalone cell pin owners via agent_cells(cell PRIMARY KEY, session)
     // in O(log N) instead of scanning agent_standalone_cell_events.
-    if let Ok(mut pin_stmt) = conn.prepare(
+    if let Ok(mut pin_stmt) = conn.prepare_cached(
         "SELECT c.session
          FROM agent_standalone_cell_pins p
          JOIN agent_cells c ON c.cell = p.cell
@@ -1543,7 +1532,7 @@ fn recompute_single_cid(
             false,
         ),
     ] {
-        if let Ok(mut stmt) = conn.prepare(sql)
+        if let Ok(mut stmt) = conn.prepare_cached(sql)
             && let Ok(mut rows) = stmt.query([cid])
         {
             while let Ok(Some(row)) = rows.next() {
@@ -1565,7 +1554,7 @@ fn recompute_single_cid(
         "SELECT s.session FROM agent_history_snapshot_run_refs r JOIN agent_history_snapshots s ON s.snapshot = r.snapshot WHERE r.content_id = ?1",
         "SELECT session FROM agent_history_snapshot_imports WHERE manifest_content_id = ?1",
     ] {
-        if let Ok(mut stmt) = conn.prepare(sql)
+        if let Ok(mut stmt) = conn.prepare_cached(sql)
             && let Ok(mut rows) = stmt.query([cid])
         {
             while let Ok(Some(row)) = rows.next() {
@@ -1951,5 +1940,218 @@ mod tests {
         assert_eq!(totals.artifact_unique_bytes, 300);
         assert_eq!(accounting["sess-b"].reclaimable_bytes, 300);
         assert_eq!(accounting["sess-b"].artifact_bytes, 300);
+    }
+
+    #[tokio::test]
+    async fn update_hook_delta_matches_full_scan_across_loose_packed_repacked_and_streamed_contents()
+     {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore, content,
+            root::{RootNamespaces, RootOwner},
+            writeback::{Notification, Prepared, Statement},
+        };
+        use rusqlite::params;
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = RootNamespaces {
+            ownership: dir.path().join("ownership"),
+            control: dir.path().join("control"),
+        };
+        let owner = std::sync::Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
+        let migrations: Vec<_> = ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS.iter())
+            .copied()
+            .collect();
+        let root = RootStore::open(owner, &migrations).await.unwrap();
+        let writer = root.data_writer().unwrap();
+
+        root.create_session("sess-pack", "fp-pack", &serde_json::json!({}), 1)
+            .await
+            .unwrap();
+        root.create_session("sess-stream", "fp-stream", &serde_json::json!({}), 2)
+            .await
+            .unwrap();
+
+        let (summary0, mut tracker) = inspect_with_tracker(&writer).await.unwrap();
+        let mut write_gen = root.write_generation();
+        assert_eq!(summary0.total_session_unique_bytes, 0);
+
+        struct SeedContents;
+        impl Statement for SeedContents {
+            type Value = (Vec<i64>, i64);
+            type Output = (Vec<i64>, i64);
+            fn execute(&self, conn: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+                let mut loose_cids = Vec::new();
+                for i in 0..20usize {
+                    let mut body = format!(r#"{{"kind":"tool_out","i":{i},"pad":""#).into_bytes();
+                    let mut state = (i as u64)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(11);
+                    for _ in 0..180 {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        body.push(b'a' + (state % 26) as u8);
+                    }
+                    body.extend_from_slice(br#""}"#);
+                    body.extend(std::iter::repeat_n(b' ', 1024));
+                    let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                    let cid = content::put(conn, &sha, &body)?;
+                    conn.execute(
+                        "INSERT INTO agent_queue_content_pins(session, request, content_id) VALUES (?1, 'req-1', ?2)",
+                        params!["sess-pack", cid],
+                    )?;
+                    loose_cids.push(cid);
+                }
+
+                // > 64 KiB compressible payload exercises streaming zeroblob + blob_open (encoding=2).
+                let big: Vec<u8> = b"seekable-frame-block-0123456789abcdef\n"
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(150_000)
+                    .collect();
+                let big_sha = format!("sha256:{}", hex::encode(Sha256::digest(&big)));
+                let mut cursor = std::io::Cursor::new(big.as_slice());
+                let big_cid = content::put_stream(conn, &big_sha, big.len() as u64, &mut cursor)?;
+                conn.execute(
+                    "INSERT INTO agent_queue_content_pins(session, request, content_id) VALUES (?1, 'req-1', ?2)",
+                    params!["sess-stream", big_cid],
+                )?;
+
+                Ok(Prepared {
+                    value: (loose_cids, big_cid),
+                    notification: Notification::NONE,
+                    changed: true,
+                })
+            }
+            fn committed(value: Self::Value) -> Self::Output {
+                value
+            }
+            fn isolated_rejection(_error: &StoreError) -> bool {
+                false
+            }
+        }
+
+        let (loose_cids, big_cid) = writer.write(SeedContents).await.unwrap();
+        let changes = root.storage_changes_since(write_gen);
+        assert!(matches!(changes, StorageChangesSince::Delta { .. }));
+        let (delta1, tracker1) = refresh_tracker(&writer, tracker, changes)
+            .await
+            .unwrap()
+            .expect("delta after seed should not force full rescan");
+        let (full1, _) = inspect_with_tracker(&writer).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&delta1).unwrap(),
+            serde_json::to_value(&full1).unwrap()
+        );
+        tracker = tracker1;
+        write_gen = root.write_generation();
+
+        // Confirm seekable blob encoding=2 and inline payload_size matches length(payload).
+        struct ReadRowMeta(i64);
+        impl Query for ReadRowMeta {
+            type Output = (i64, i64, i64);
+            fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
+                Ok(conn.query_row(
+                    "SELECT encoding, payload_size, length(payload) FROM contents WHERE id = ?1",
+                    [self.0],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            }
+        }
+        let (enc, inline_size, blob_len) = writer.query(ReadRowMeta(big_cid)).await.unwrap();
+        assert_eq!(enc, content::ENCODING_ZSTD_SEEKABLE);
+        assert_eq!(inline_size, blob_len);
+
+        // Step 2: Pack loose rows into content_packs (encoding 5 -> 4); update_hook must mark
+        // dirty contents rows and delta must match full scan bit-for-bit with proportional pack share.
+        root.compact_storage().await.unwrap();
+        struct ReadPackStats;
+        impl Query for ReadPackStats {
+            type Output = (i64, i64);
+            fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
+                Ok(conn.query_row(
+                    "SELECT
+                         (SELECT COUNT(*) FROM contents WHERE encoding = 4),
+                         COALESCE((SELECT SUM(length(payload)) FROM content_packs), 0)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            }
+        }
+        let (packed_rows, pack_compressed_bytes) = writer.query(ReadPackStats).await.unwrap();
+        assert_eq!(packed_rows, loose_cids.len() as i64);
+        assert!(pack_compressed_bytes > 0);
+
+        let changes2 = root.storage_changes_since(write_gen);
+        assert!(matches!(changes2, StorageChangesSince::Delta { .. }));
+        let (delta2, tracker2) = refresh_tracker(&writer, tracker, changes2)
+            .await
+            .unwrap()
+            .expect("delta after packing should update incrementally");
+        let (full2, _) = inspect_with_tracker(&writer).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&delta2).unwrap(),
+            serde_json::to_value(&full2).unwrap()
+        );
+
+        let pack_session = delta2
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "sess-pack")
+            .unwrap();
+        assert!(
+            pack_session
+                .referenced_bytes
+                .abs_diff(pack_compressed_bytes as u64)
+                <= packed_rows as u64,
+            "packed session bytes {} drifted from compressed pack bytes {}",
+            pack_session.referenced_bytes,
+            pack_compressed_bytes
+        );
+
+        // Step 3: Upsert agent_session_values and verify incremental tracking remains exact.
+        struct UpsertSessionValue(i64);
+        impl Statement for UpsertSessionValue {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, conn: &Connection) -> Result<Prepared<()>, StoreError> {
+                conn.execute(
+                    "INSERT INTO agent_session_values(session, key, value_content_id, fact_id)
+                     VALUES ('sess-stream', 'shared', ?1, 'f1')",
+                    [self.0],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    notification: Notification::NONE,
+                    changed: true,
+                })
+            }
+            fn committed(_value: ()) {}
+            fn isolated_rejection(_error: &StoreError) -> bool {
+                false
+            }
+        }
+        write_gen = root.write_generation();
+        writer
+            .write(UpsertSessionValue(loose_cids[0]))
+            .await
+            .unwrap();
+        let changes3 = root.storage_changes_since(write_gen);
+        let (delta3, _) = refresh_tracker(&writer, tracker2, changes3)
+            .await
+            .unwrap()
+            .expect("delta after shared ref should update incrementally");
+        let (full3, _) = inspect_with_tracker(&writer).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&delta3).unwrap(),
+            serde_json::to_value(&full3).unwrap()
+        );
+        assert!(delta3.shared_content_bytes > 0);
+
+        root.shutdown().await.unwrap();
     }
 }

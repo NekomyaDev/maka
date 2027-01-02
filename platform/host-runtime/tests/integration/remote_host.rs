@@ -1606,6 +1606,7 @@ async fn pre_v82_legacy_peer_pairing_is_upgraded_in_place_by_v82_migration() {
             .copied()
             .collect();
         let store = Arc::new(RootStore::open(root.clone(), &pre_v82).await.unwrap());
+        store.drain().await;
         let contract = logs::contract();
         let logs_pkg = package(
             "test.logs",
@@ -1625,22 +1626,11 @@ async fn pre_v82_legacy_peer_pairing_is_upgraded_in_place_by_v82_migration() {
         );
         let consumer = Uuid::new_v4();
         let deployment = Uuid::new_v4();
-        let source = store
-            .commit_application(
-                deployment,
-                0,
-                serde_json::from_value(json!({"instances":{
-                    "logs":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":logs_pkg.application_ref()},"usePackage":"host"},
-                    "gateway":{"key":consumer,"package":{"source":"pinned","package":gateway_pkg.application_ref()},"usePackage":"host",
-                        "bindings":{"hostLogs":[{"kind":"instance","path":["logs"],"export":"HostLogs"}]}}
-                }}))
-                .unwrap(),
-                vec![],
-                vec![logs_pkg, gateway_pkg],
-            )
-            .await
-            .unwrap();
-
+        let source = maka_plugin_core::deployment::DeploymentRef {
+            state_domain: root.root_id().to_owned(),
+            deployment,
+            revision: 1,
+        };
         let endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint> =
             serde_json::from_value(json!({
                 "hostLogs":{"consumer":[consumer],"import":"hostLogs","grant":{"methods":["read","watch"],"recovery":false}}
@@ -1663,14 +1653,59 @@ async fn pre_v82_legacy_peer_pairing_is_upgraded_in_place_by_v82_migration() {
                 serde_json::to_vec(&(&source, &legacy_config)).unwrap()
             ))
         );
-        store
-            .select_committed_application_launch(
-                source.clone(),
-                serde_json::to_value(&legacy_config).unwrap(),
+        {
+            let conn = rusqlite::Connection::open(
+                root.canonical_path()
+                    .join(maka_event_log::root::ROOT_DATABASE),
             )
-            .await
             .unwrap();
-        store.drain().await;
+            maka_event_log::content::register_sql_functions(&conn).unwrap();
+            let deployment_str = deployment.to_string();
+            let input_json = serde_json::to_string(&json!({"instances":{
+                "logs":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":logs_pkg.application_ref()},"usePackage":"host"},
+                "gateway":{"key":consumer,"package":{"source":"pinned","package":gateway_pkg.application_ref()},"usePackage":"host",
+                    "bindings":{"hostLogs":[{"kind":"instance","path":["logs"],"export":"HostLogs"}]}}
+            }}))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO application_sources(deployment, revision, input_json, remote_exports_json) VALUES (?1, 1, ?2, '[]')",
+                rusqlite::params![&deployment_str, &input_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO application_deployments(id, revision) VALUES (?1, 1)",
+                rusqlite::params![&deployment_str],
+            )
+            .unwrap();
+            for pkg in [&logs_pkg, &gateway_pkg] {
+                let pkg_id = &pkg.manifest().id;
+                let rev = pkg.digest();
+                conn.execute(
+                    "INSERT INTO application_packages(id, revision) VALUES (?1, ?2)",
+                    rusqlite::params![pkg_id, rev],
+                )
+                .unwrap();
+                for (path, bytes) in pkg.files() {
+                    let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)));
+                    let cid = maka_event_log::content::put_pre_v94(&conn, &digest, bytes).unwrap();
+                    conn.execute(
+                        "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![pkg_id, rev, path, cid],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO application_source_packages(deployment, source_revision, id, revision) VALUES (?1, 1, ?2, ?3)",
+                    rusqlite::params![&deployment_str, pkg_id, rev],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO application_launch(singleton, deployment, configuration, pending) VALUES (1, ?1, ?2, NULL)",
+                rusqlite::params![&deployment_str, serde_json::to_string(&legacy_config).unwrap()],
+            )
+            .unwrap();
+        }
 
         let valid_peer = PeerId::new("valid-legacy-peer".into()).unwrap();
         let obsolete_peer = PeerId::new("obsolete-legacy-peer".into()).unwrap();

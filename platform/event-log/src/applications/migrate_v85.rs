@@ -789,7 +789,7 @@ fn persist_upgraded_packages(
                 Some(id) => id,
                 None => {
                     let digest = format!("sha256:{}", hex::encode(Sha256::digest(&file.bytes)));
-                    crate::content::put(c, &digest, &file.bytes)?
+                    crate::content::put_pre_v94(c, &digest, &file.bytes)?
                 }
             };
             insert_file.execute(params![&entry.id, &entry.new_rev, &file.path, content_id])?;
@@ -1711,7 +1711,7 @@ mod tests {
                 .unwrap();
                 for (path, bytes) in pkg.files() {
                     let digest = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
-                    let cid = crate::content::put(&conn, &digest, bytes).unwrap();
+                    let cid = crate::content::put_pre_v94(&conn, &digest, bytes).unwrap();
                     conn.execute(
                         "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
                         params![pkg_id, rev, path, cid],
@@ -1921,7 +1921,7 @@ mod tests {
                 .unwrap();
                 for (path, bytes) in pkg.files() {
                     let digest = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
-                    let cid = crate::content::put(&conn, &digest, bytes).unwrap();
+                    let cid = crate::content::put_pre_v94(&conn, &digest, bytes).unwrap();
                     conn.execute(
                         "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
                         params![pkg_id, rev, path, cid],
@@ -2119,7 +2119,7 @@ mod tests {
                 .unwrap();
                 for (path, bytes) in pkg.files() {
                     let digest = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
-                    let cid = crate::content::put(&conn, &digest, bytes).unwrap();
+                    let cid = crate::content::put_pre_v94(&conn, &digest, bytes).unwrap();
                     conn.execute(
                         "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
                         params![pkg_id, rev, path, cid],

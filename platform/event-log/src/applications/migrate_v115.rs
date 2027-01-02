@@ -901,7 +901,7 @@ fn persist_upgraded_packages(
                 Some(id) => id,
                 None => {
                     let digest = format!("sha256:{}", hex::encode(Sha256::digest(&file.bytes)));
-                    crate::content::put(c, &digest, &file.bytes)?
+                    crate::content::put_v94_to_v133(c, &digest, &file.bytes)?
                 }
             };
             insert_file.execute(params![&entry.id, &entry.new_rev, &file.path, content_id])?;
@@ -1570,7 +1570,7 @@ fn migrate_operations_and_intents(c: &Connection) -> Result<(), StoreError> {
                 if mutated {
                     let encoded = serde_json::to_vec(&result)?;
                     let digest = format!("sha256:{}", hex::encode(Sha256::digest(&encoded)));
-                    let new_cid = crate::content::put(c, &digest, &encoded)?;
+                    let new_cid = crate::content::put_v94_to_v133(c, &digest, &encoded)?;
                     if new_cid != cid {
                         update_op_outcome.execute(params![new_cid, rowid])?;
                         release_content.execute([cid])?;
@@ -1666,7 +1666,7 @@ mod tests {
         .unwrap();
         for (path, bytes) in pkg.files() {
             let digest = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
-            let cid = crate::content::put(db, &digest, bytes).unwrap();
+            let cid = crate::content::put_v94_to_v133(db, &digest, bytes).unwrap();
             db.execute(
                 "INSERT INTO application_package_files(id, revision, path, content_id) VALUES (?1, ?2, ?3, ?4)",
                 params![id, rev, path, cid],

@@ -148,4 +148,35 @@ impl ContentBlob {
             }
         }
     }
+
+    /// Historical migration content writer for schema v94..=v133 (preserves v94 loose_contents
+    /// shunting and omits v134 payload_size).
+    pub(crate) fn store_v94_to_v133(&self, connection: &Connection) -> Result<i64, StoreError> {
+        match &self.body {
+            Body::Memory(bytes) => {
+                content::put_v94_to_v133(connection, &self.reference.digest, bytes)
+            }
+            Body::Encoded {
+                raw: _,
+                payload,
+                encoding,
+                logical_bytes,
+            } => content::put_encoded_v94_to_v133(
+                connection,
+                &self.reference.digest,
+                payload,
+                *encoding,
+                *logical_bytes,
+            ),
+            Body::Prepared(body) => {
+                let mut reader = body.reader()?;
+                content::put_stream_v94_to_v133(
+                    connection,
+                    &self.reference.digest,
+                    self.reference.bytes,
+                    reader.as_mut(),
+                )
+            }
+        }
+    }
 }

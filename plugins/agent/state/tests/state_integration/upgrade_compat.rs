@@ -908,7 +908,7 @@ async fn upgrade_only_promotes_workers_with_a_successful_local_detach_receipt()
             let bytes = serde_json::to_vec(&OperationResult::Success {
                 value: json!({"id":qualified}),
             })?;
-            let result = content::put(&c, &content_digest(&bytes), &bytes)?;
+            let result = content::put_v94_to_v133(&c, &content_digest(&bytes), &bytes)?;
             c.execute(
                 "INSERT INTO plugin_data VALUES('maka.baka','profile',?1,2,NULL),('maka.baka','profile',?2,2,NULL)",
                 params![format!("ma_a_watch/{id}"),format!("ma_a_cursor/{qualified}")],

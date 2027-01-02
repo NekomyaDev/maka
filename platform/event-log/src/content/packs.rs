@@ -874,6 +874,22 @@ pub(crate) fn build_pack(candidates: PackCandidates) -> Result<Option<PreparedPa
     }))
 }
 
+/// Proportional compressed byte share of a packed member inside its content_packs row.
+/// Mirrors the v132 SQL trigger expression so contents.payload_size tracks compressed pack bytes.
+pub(crate) fn packed_payload_size(
+    member_logical: i64,
+    pack_compressed: i64,
+    pack_logical: i64,
+) -> i64 {
+    if member_logical <= 0 || pack_compressed <= 0 || pack_logical <= 0 {
+        return 0;
+    }
+    let numerator =
+        (member_logical as u128) * (pack_compressed as u128) + ((pack_logical as u128) / 2);
+    let share = (numerator / (pack_logical as u128)).max(1);
+    i64::try_from(share).unwrap_or(i64::MAX)
+}
+
 /// Phase 3 (short writer tx): insert one immutable pack and repoint packed contents rows.
 pub(crate) fn apply_pack(
     conn: &mut Connection,
@@ -886,6 +902,8 @@ pub(crate) fn apply_pack(
     if let Some(pack) = prepared {
         let logical_i64 = i64::try_from(pack.logical_bytes)
             .map_err(|_| StoreError::InvalidTransition("pack logical_bytes overflow".into()))?;
+        let compressed_i64 = i64::try_from(pack.compressed.len())
+            .map_err(|_| StoreError::InvalidTransition("pack compressed size overflow".into()))?;
         tx.prepare_cached("INSERT INTO content_packs(logical_bytes, payload) VALUES (?1, ?2)")?
             .execute(params![logical_i64, pack.compressed.as_slice()])?;
         let pack_id = tx.last_insert_rowid();
@@ -894,8 +912,8 @@ pub(crate) fn apply_pack(
             // exact OLD.loose_id of the updated row even across same-digest id reuse.
             let mut update = tx.prepare_cached(
                 "UPDATE contents
-                 SET payload = ?1, encoding = ?2, logical_bytes = ?3, pack_id = ?4, loose_id = NULL
-                 WHERE id = ?5 AND content_sha256 = ?6 AND pack_id IS NULL AND encoding IN (0, 1, 3, 5)",
+                 SET payload = ?1, encoding = ?2, logical_bytes = ?3, payload_size = ?4, pack_id = ?5, loose_id = NULL
+                 WHERE id = ?6 AND content_sha256 = ?7 AND pack_id IS NULL AND encoding IN (0, 1, 3, 5)",
             )?;
             for entry in &pack.entries {
                 let ptr = PackPointer {
@@ -905,10 +923,13 @@ pub(crate) fn apply_pack(
                     tag: pack.tag,
                 }
                 .encode()?;
+                let payload_size =
+                    packed_payload_size(entry.len as i64, compressed_i64, logical_i64);
                 let changed = update.execute(params![
                     ptr.as_slice(),
                     ENCODING_PACKED,
                     entry.len as i64,
+                    payload_size,
                     pack_id,
                     entry.id,
                     entry.content_sha256.as_str(),
@@ -1941,6 +1962,9 @@ pub(crate) fn apply_repack(
         let tag = pack_tag(&comp);
         let logical_i64 = i64::try_from(prepared.logical_bytes)
             .map_err(|_| StoreError::InvalidTransition("repacked logical size overflow".into()))?;
+        let compressed_i64 = i64::try_from(comp.len()).map_err(|_| {
+            StoreError::InvalidTransition("repacked compressed size overflow".into())
+        })?;
         let new_pack_id: i64 = tx.query_row(
             "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
              VALUES(?1, ?2, 0) RETURNING id",
@@ -1950,8 +1974,8 @@ pub(crate) fn apply_repack(
         let mut repointed = 0usize;
         {
             let mut upd = tx.prepare_cached(
-                "UPDATE contents SET payload = ?1, pack_id = ?2
-                 WHERE id = ?3 AND content_sha256 = ?4 AND pack_id = ?5 AND encoding = 4",
+                "UPDATE contents SET payload = ?1, payload_size = ?2, pack_id = ?3
+                 WHERE id = ?4 AND content_sha256 = ?5 AND pack_id = ?6 AND encoding = 4",
             )?;
             for (cid, digest, old_pack_id, offset, len) in prepared.relocated {
                 let ptr = PackPointer {
@@ -1961,8 +1985,10 @@ pub(crate) fn apply_repack(
                     tag,
                 }
                 .encode()?;
+                let payload_size = packed_payload_size(len as i64, compressed_i64, logical_i64);
                 repointed += upd.execute(params![
                     ptr.as_slice(),
+                    payload_size,
                     new_pack_id,
                     cid,
                     digest.as_str(),
@@ -2000,12 +2026,13 @@ mod tests {
              );
              CREATE TABLE contents (
                  id INTEGER PRIMARY KEY,
-                 content_sha256 TEXT NOT NULL UNIQUE,
-                 payload BLOB NOT NULL,
                  encoding INTEGER NOT NULL DEFAULT 0,
                  logical_bytes INTEGER,
+                 payload_size INTEGER NOT NULL CHECK(payload_size >= 0),
                  pack_id INTEGER,
-                 loose_id INTEGER REFERENCES loose_contents(id)
+                 loose_id INTEGER REFERENCES loose_contents(id),
+                 content_sha256 TEXT NOT NULL UNIQUE,
+                 payload BLOB NOT NULL
              );
              CREATE INDEX contents_loose_id ON contents(loose_id) WHERE loose_id IS NOT NULL;
              CREATE TABLE content_packs (
@@ -2059,9 +2086,9 @@ mod tests {
         conn.execute("DELETE FROM contents WHERE id = ?1", [last_id])
             .unwrap();
         conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes)
-             VALUES(?1, ?2, ?3, 0, NULL)",
-            params![last_id, &new_sha, &new_payload],
+            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes, payload_size)
+             VALUES(?1, ?2, ?3, 0, NULL, ?4)",
+            params![last_id, &new_sha, &new_payload, new_payload.len() as i64],
         )
         .unwrap();
 
@@ -2235,20 +2262,32 @@ mod tests {
                 .unwrap(),
             1
         );
-        // Verify content_payload_sizes records real encoded loose payload length (not 8-byte pointer).
-        let (cps_bytes, loose_bytes): (i64, i64) = conn
+        // Verify inline contents.payload_size records real encoded loose payload length (not 8-byte pointer).
+        let (inline_bytes, loose_bytes): (i64, i64) = conn
             .query_row(
-                "SELECT s.payload_bytes, length(l.payload)
+                "SELECT c.payload_size, length(l.payload)
                  FROM contents c
-                 JOIN content_payload_sizes s ON s.id = c.id
                  JOIN loose_contents l ON l.id = c.loose_id
                  WHERE c.id = ?1",
                 [extra_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(cps_bytes, loose_bytes);
-        assert!(cps_bytes > 64);
+        assert_eq!(inline_bytes, loose_bytes);
+        assert!(inline_bytes > 64);
+
+        // Verify packed rows (encoding = 4) record proportional compressed pack share, not the 20-byte pointer.
+        let (packed_count, packed_sum, pack_compressed): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(c.payload_size), 0), COALESCE((SELECT SUM(length(payload)) FROM content_packs), 0)
+                 FROM contents c
+                 WHERE c.encoding = 4",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(packed_count > 0);
+        assert!((packed_sum - pack_compressed).abs() <= packed_count);
 
         conn.execute("DELETE FROM contents WHERE id = ?1", [extra_id])
             .unwrap();
@@ -2819,6 +2858,87 @@ mod tests {
         assert_eq!(
             packs_after, packs_before,
             "zero-match apply_app_pack must not leak an orphan owned_by_apps=1 pack"
+        );
+    }
+
+    #[test]
+    fn v94_to_v133_historical_stream_writer_preserves_loose_shunting_and_avoids_leaf_slack() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v133_loose_ab.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        let pre_134: Vec<_> = crate::ROOT_MIGRATIONS
+            .iter()
+            .filter(|m| m.version <= 133)
+            .copied()
+            .collect();
+        crate::schema::initialize_connection(&conn, &pre_134, Some(&db_path)).unwrap();
+        crate::content::register_sql_functions(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+
+        // Simulate v131/v133 historical restore writing 2,048 unique 220-byte raw rows via
+        // put_prepared_stream_v94_to_v133 (the exact path used by cold_archive::migration).
+        {
+            let tx = conn.transaction().unwrap();
+            for i in 0..2048u32 {
+                let mut body = format!("v131-restore-{i:06}-").into_bytes();
+                let mut st = (i as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(5);
+                while body.len() < 220 {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    body.push(b'a' + (st % 26) as u8);
+                }
+                let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                let mut prepared = crate::content::prepare_stream(
+                    &sha,
+                    body.len() as u64,
+                    &mut std::io::Cursor::new(body.as_slice()),
+                )
+                .unwrap();
+                crate::content::put_prepared_stream_v94_to_v133(&tx, &mut prepared).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // All 2,048 pack-eligible rows must land in loose_contents (encoding=5), not inline in contents.
+        let (loose_rows, inline_rows): (i64, i64) = conn
+            .query_row(
+                "SELECT
+                     (SELECT COUNT(*) FROM contents WHERE encoding = 5 AND loose_id IS NOT NULL),
+                     (SELECT COUNT(*) FROM contents WHERE encoding IN (0, 1, 3))",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(loose_rows, 2048);
+        assert_eq!(inline_rows, 0);
+
+        // Upgrade to v134, then pack all rows into content_packs.
+        crate::schema::initialize_connection(&conn, crate::ROOT_MIGRATIONS, Some(&db_path))
+            .unwrap();
+        while let Some(candidates) = fetch_pack_candidates(&conn, 1, 1).unwrap() {
+            let advance = candidates.next_cursor;
+            let prepared = build_pack(candidates).unwrap();
+            let report = apply_pack(&mut conn, prepared, advance).unwrap();
+            if report.packed_rows == 0 {
+                break;
+            }
+        }
+
+        let (leaf_pgsize, leaf_unused): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(pgsize), 0), COALESCE(SUM(unused), 0)
+                 FROM dbstat WHERE name = 'contents' AND pagetype = 'leaf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let unused_pct = (leaf_unused as f64) * 100.0 / (leaf_pgsize.max(1) as f64);
+        assert!(
+            unused_pct < 25.0,
+            "contents leaf unused {unused_pct:.2}% regressed (pgsize={leaf_pgsize}, unused={leaf_unused})"
         );
     }
 }

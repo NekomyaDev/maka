@@ -28,6 +28,14 @@ fn restore_legacy_run_schema(
         configure(connection)?;
     }
     connection.execute_batch("ALTER TABLE agent_runs DROP COLUMN realtime")?;
+    let has_payload_size: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contents') WHERE name = 'payload_size')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_payload_size {
+        connection.execute_batch("ALTER TABLE contents DROP COLUMN payload_size")?;
+    }
     Ok(())
 }
 

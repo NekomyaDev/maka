@@ -1123,7 +1123,7 @@ fn migrate_remove_not_your_worker(
             let mut rewritten_ids: HashMap<i64, i64> = HashMap::new();
             for (old_id, replacement) in outcome_cache {
                 if let Some((digest, new_bytes)) = replacement {
-                    let new_id = maka_event_log::content::put(c, &digest, &new_bytes)?;
+                    let new_id = maka_event_log::content::put_pre_v94(c, &digest, &new_bytes)?;
                     rewritten_ids.insert(old_id, new_id);
                 }
             }

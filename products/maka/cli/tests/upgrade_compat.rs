@@ -3484,7 +3484,109 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "v66 agent_usage_json_blobs JSON validity violated on {rel}"
                 );
             }
-            if versions.contains(&77) {
+            if versions.contains(&134) {
+                let has_contents: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_contents {
+                    let shadow_objects: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sqlite_master
+                             WHERE name = 'content_payload_sizes'
+                                OR name LIKE 'content_payload_sizes_%'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        shadow_objects, 0,
+                        "v134 must drop content_payload_sizes table and all triggers on {rel}"
+                    );
+
+                    let columns: Vec<(String, i64)> = conn
+                        .prepare(
+                            "SELECT name, hidden FROM pragma_table_xinfo('contents') ORDER BY cid",
+                        )
+                        .unwrap()
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    assert_eq!(
+                        columns,
+                        vec![
+                            ("id".to_owned(), 0),
+                            ("encoding".to_owned(), 0),
+                            ("logical_bytes".to_owned(), 0),
+                            ("payload_size".to_owned(), 0),
+                            ("pack_id".to_owned(), 0),
+                            ("loose_id".to_owned(), 0),
+                            ("content_sha256".to_owned(), 0),
+                            ("payload".to_owned(), 0),
+                        ],
+                        "v134 must place fixed-width metadata + payload_size before payload with zero generated columns on {rel}"
+                    );
+
+                    let payload_indexes: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*)
+                             FROM pragma_index_list('contents') il
+                             JOIN pragma_index_info(il.name) ii
+                             WHERE ii.name = 'payload'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        payload_indexes, 0,
+                        "v134 must never index contents.payload (preserves sqlite3_blob_open) on {rel}"
+                    );
+
+                    let mismatched: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents c
+                             WHERE c.payload_size IS NULL
+                                OR c.payload_size != CASE
+                                    WHEN c.encoding = 4 THEN (
+                                        SELECT CASE
+                                            WHEN COALESCE(c.logical_bytes, 0) <= 0
+                                                OR COALESCE(length(p.payload), 0) <= 0
+                                                OR COALESCE(p.logical_bytes, 0) <= 0
+                                            THEN 0
+                                            ELSE MAX(1, (c.logical_bytes * length(p.payload) + p.logical_bytes / 2) / p.logical_bytes)
+                                        END
+                                        FROM content_packs p WHERE p.id = c.pack_id
+                                    )
+                                    WHEN c.encoding = 5 THEN (
+                                        SELECT length(l.payload) FROM loose_contents l WHERE l.id = c.loose_id
+                                    )
+                                    ELSE length(c.payload)
+                                END",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        mismatched, 0,
+                        "v134 inline contents.payload_size must match every row across encodings 0..=5 on {rel}"
+                    );
+
+                    let fk_violations: i64 = conn
+                        .prepare("PRAGMA foreign_key_check(contents)")
+                        .unwrap()
+                        .query_map([], |_| Ok(()))
+                        .unwrap()
+                        .count() as i64;
+                    assert_eq!(
+                        fk_violations, 0,
+                        "v134 contents foreign_key_check must have zero violations on {rel}"
+                    );
+                }
+            } else if versions.contains(&77) {
                 let has_contents: bool = conn
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='contents')",
@@ -5165,7 +5267,7 @@ async fn verify_legacy_computer() -> Result<(), Box<dyn std::error::Error>> {
         let c = Connection::open(&db)?;
         content::register_sql_functions(&c)?;
         let run = Uuid::new_v4().to_string();
-        let spec = content::put(
+        let spec = content::put_v94_to_v133(
             &c,
             &maka_agent_facts::artifact::content_digest(b"{}"),
             b"{}",
@@ -9648,9 +9750,10 @@ async fn upgrade_v115_v20_legacy_bot_to_baka_in_place() {
         revert_room_agent_migration(&conn);
         conn.execute_batch("DROP INDEX agent_queue_items_interrupted_run;")
             .unwrap();
-        // Replay both data upgrades over the legacy outbox.
+        revert_v134_contents_layout(&conn);
+        // Replay data upgrades over the legacy outbox through v134 in chronological order.
         conn.execute(
-            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120, 121, 122)",
+            "DELETE FROM _sqlx_migrations WHERE version IN (115, 116, 117, 118, 120, 121, 122, 134)",
             [],
         )
         .unwrap();
@@ -10665,6 +10768,10 @@ async fn upgrade_cold_archive_v1_through_0115_0129_0131_pins_zero_thaw_and_refre
                 .await
                 .unwrap(),
         );
+        Connection::open(root_dir.join("runtime-rust.sqlite"))
+            .unwrap()
+            .execute_batch("ALTER TABLE contents ADD COLUMN payload_size INTEGER;")
+            .unwrap();
         let data = root.data_writer().unwrap();
         let store = Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap();
         let run1 = admit_completed(
@@ -10690,9 +10797,11 @@ async fn upgrade_cold_archive_v1_through_0115_0129_0131_pins_zero_thaw_and_refre
     {
         let c = Connection::open(&db_path).unwrap();
         content::register_sql_functions(&c).unwrap();
+        c.execute_batch("ALTER TABLE contents DROP COLUMN payload_size;")
+            .unwrap();
         c.execute_batch("PRAGMA foreign_keys = ON").unwrap();
 
-        let media_cid = content::put(&c, &media_sha, &media_bytes).unwrap();
+        let media_cid = content::put_v94_to_v133(&c, &media_sha, &media_bytes).unwrap();
         c.execute(
             "INSERT INTO agent_content_pins(run,content_id) VALUES(?1,?2)",
             params![run1.to_string(), media_cid],
@@ -10933,7 +11042,7 @@ async fn upgrade_cold_archive_v1_through_0115_0129_0131_pins_zero_thaw_and_refre
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .unwrap();
-            let seq_spec_cid = content::put(&seq_db, &spec_sha, &spec_bytes).unwrap();
+            let seq_spec_cid = content::put_v94_to_v133(&seq_db, &spec_sha, &spec_bytes).unwrap();
             seq_db
                 .execute(
                     "INSERT INTO agent_namespaces(owner,session) VALUES(?1,?2)",
@@ -11392,6 +11501,10 @@ async fn upgrade_s1b_in_place_0132_0133_and_secondary_dbs() {
                 .await
                 .unwrap(),
         );
+        Connection::open(root_dir.join(ROOT_DATABASE))
+            .unwrap()
+            .execute_batch("ALTER TABLE contents ADD COLUMN payload_size INTEGER;")
+            .unwrap();
         let data = root.data_writer().unwrap();
         let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
         let empty = ContentBlob::json(&json!({})).unwrap();
@@ -11501,8 +11614,17 @@ async fn upgrade_s1b_in_place_0132_0133_and_secondary_dbs() {
         drop(root);
 
         let mut c = Connection::open(root_dir.join(ROOT_DATABASE)).unwrap();
-        c.pragma_update(None, "foreign_keys", true).unwrap();
+        for f in maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .filter_map(|m| m.configure)
+        {
+            f(&c).unwrap();
+        }
         maka_event_log::content::register_sql_functions(&c).unwrap();
+        c.execute_batch("ALTER TABLE contents DROP COLUMN payload_size;")
+            .unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
         let pinned_ref = format!(
             r#"{{"source":{{"deployment":"{dep}","revision":1}},"namespace":{ns_a},"operation":"{pinned_op}"}}"#
         );
@@ -11878,4 +12000,364 @@ async fn upgrade_s1b_in_place_0132_0133_and_secondary_dbs() {
             "70 latest-rev terminal + 1 open preserved; 90 old-rev dead pruned"
         );
     }
+}
+
+#[tokio::test]
+async fn upgrade_v133_to_v134_rebuilds_contents_in_place_drops_shadow_table_and_fixes_packed_ledger()
+ {
+    use maka_agent_state::storage::inspect_with_tracker;
+    use maka_event_log::{
+        RootStore, content,
+        root::{RootNamespaces, RootOwner},
+    };
+    use rusqlite::{Connection, params};
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ns_dirs = RootNamespaces {
+        ownership: tmp.path().join("ownership"),
+        control: tmp.path().join("control"),
+    };
+    let root_dir = tmp.path().join("root");
+
+    let mut full_migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS.iter())
+        .copied()
+        .collect();
+    full_migrations.sort_by_key(|m| m.version);
+    let pre_134: Vec<_> = full_migrations
+        .iter()
+        .copied()
+        .filter(|m| m.version <= 133)
+        .collect();
+
+    // 1. Seed a genuine v133 database with raw (0), single-zstd (1/3), seekable >64 KiB (2),
+    //    packed (4 in content_packs), and loose (5 in loose_contents) rows pinned to a session.
+    let mut expected_blobs: Vec<(i64, String, Vec<u8>)> = Vec::new();
+    let pack_compressed_before: i64;
+    let packed_row_count_before: i64;
+    {
+        let owner = Arc::new(RootOwner::create(&root_dir, &ns_dirs).unwrap());
+        let root = RootStore::open(owner, &pre_134).await.unwrap();
+        root.create_session("sess-v133", "fp-v133", &serde_json::json!({}), 1)
+            .await
+            .unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    let db_path = root_dir.join("runtime-rust.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        content::register_sql_functions(&conn).unwrap();
+
+        // Raw row (encoding = 0)
+        let raw_bytes = b"tiny-raw-v133".to_vec();
+        let raw_sha = format!("sha256:{}", hex::encode(Sha256::digest(&raw_bytes)));
+        let raw_id = content::put_v94_to_v133(&conn, &raw_sha, &raw_bytes).unwrap();
+        expected_blobs.push((raw_id, raw_sha, raw_bytes));
+
+        // Seekable >64 KiB row (encoding = 2 via blob_open)
+        let big_bytes: Vec<u8> = b"v133-seekable-chunk-0123456789abcdef
+"
+        .iter()
+        .copied()
+        .cycle()
+        .take(140_000)
+        .collect();
+        let big_sha = format!("sha256:{}", hex::encode(Sha256::digest(&big_bytes)));
+        let mut prepared = content::prepare_stream(
+            &big_sha,
+            big_bytes.len() as u64,
+            &mut std::io::Cursor::new(big_bytes.as_slice()),
+        )
+        .unwrap();
+        let big_id = content::put_prepared_stream_v94_to_v133(&conn, &mut prepared).unwrap();
+        expected_blobs.push((big_id, big_sha, big_bytes));
+
+        // Loose row (encoding = 5 in loose_contents)
+        let loose_bytes = format!(r#"{{"kind":"loose","pad":"{}"}}"#, "L".repeat(800)).into_bytes();
+        let loose_sha = format!("sha256:{}", hex::encode(Sha256::digest(&loose_bytes)));
+        let loose_encoded = content::encode(&loose_bytes).unwrap();
+        let loose_id: i64 = conn
+            .query_row(
+                "INSERT INTO loose_contents(payload, inner_encoding) VALUES (?1, ?2) RETURNING id",
+                params![loose_encoded.payload.as_ref(), loose_encoded.encoding],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let loose_cid: i64 = conn
+            .query_row(
+                "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, loose_id)
+                 VALUES (?1, ?2, 5, ?3, ?4) RETURNING id",
+                params![
+                    &loose_sha,
+                    loose_id.to_le_bytes().as_slice(),
+                    loose_bytes.len() as i64,
+                    loose_id,
+                ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        expected_blobs.push((loose_cid, loose_sha, loose_bytes));
+
+        // 16 packed rows (encoding = 4 in content_packs)
+        let mut concat = Vec::new();
+        let mut member_meta = Vec::new();
+        for i in 0..16usize {
+            let mut body = format!(r#"{{"kind":"packed","i":{i},"pad":""#).into_bytes();
+            let mut st = (i as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(3);
+            for _ in 0..220 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                body.push(b'a' + (st % 26) as u8);
+            }
+            body.extend_from_slice(br#""}"#);
+            body.extend(std::iter::repeat_n(b' ', 900));
+            let offset = concat.len() as u32;
+            let len = body.len() as u32;
+            concat.extend_from_slice(&body);
+            let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+            member_meta.push((sha, body, offset, len));
+        }
+        let pack_compressed = zstd::bulk::compress(&concat, 3).unwrap();
+        let pack_tag = {
+            let h = Sha256::digest(&pack_compressed);
+            u32::from_le_bytes([h[0], h[1], h[2], h[3]])
+        };
+        let pack_id: i64 = conn
+            .query_row(
+                "INSERT INTO content_packs(logical_bytes, payload) VALUES (?1, ?2) RETURNING id",
+                params![concat.len() as i64, pack_compressed.as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        pack_compressed_before = pack_compressed.len() as i64;
+        packed_row_count_before = member_meta.len() as i64;
+
+        for (sha, body, offset, len) in member_meta {
+            let mut ptr = [0u8; 20];
+            ptr[0..8].copy_from_slice(&pack_id.to_le_bytes());
+            ptr[8..12].copy_from_slice(&offset.to_le_bytes());
+            ptr[12..16].copy_from_slice(&len.to_le_bytes());
+            ptr[16..20].copy_from_slice(&pack_tag.to_le_bytes());
+            let cid: i64 = conn
+                .query_row(
+                    "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, pack_id)
+                     VALUES (?1, ?2, 4, ?3, ?4) RETURNING id",
+                    params![&sha, ptr.as_slice(), len as i64, pack_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            expected_blobs.push((cid, sha, body));
+        }
+
+        conn.execute(
+            "INSERT INTO agent_namespaces(owner, session) VALUES ('{}', 'sess-v133')",
+            [],
+        )
+        .unwrap();
+        for (cid, _, _) in &expected_blobs {
+            conn.execute(
+                "INSERT INTO agent_queue_content_pins(session, request, content_id) VALUES ('sess-v133', 'req-1', ?1)",
+                [cid],
+            )
+            .unwrap();
+        }
+
+        // Pre-v134 baseline: content_payload_sizes exists and underestimates packed rows at 20 bytes each.
+        let old_packed_sum: i64 = conn
+            .query_row(
+                "SELECT SUM(s.payload_bytes) FROM content_payload_sizes s
+                 JOIN contents c ON c.id = s.id WHERE c.encoding = 4",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_packed_sum, packed_row_count_before * 20);
+        assert!(pack_compressed_before > old_packed_sum * 3);
+    }
+
+    // 2. Cold upgrade v133 -> v134 and run full ledger assertions + live continuation.
+    {
+        let root_owner = RootOwner::open(&root_dir, &ns_dirs).unwrap();
+        let root = RootStore::open(Arc::new(root_owner), &full_migrations)
+            .await
+            .unwrap();
+
+        let ledgers = verify_sqlite_integrity_and_migrations(&root_dir);
+        assert!(ledgers["runtime-rust.sqlite"].contains(&134));
+
+        let writer = root.data_writer().unwrap();
+
+        // Every pre-v134 blob reads back byte-for-byte identical.
+        struct VerifyMigratedBlobs(Vec<(i64, String, Vec<u8>)>);
+        impl maka_event_log::connection::Query for VerifyMigratedBlobs {
+            type Output = i64;
+            fn execute(self, conn: &Connection) -> Result<i64, maka_event_log::StoreError> {
+                for (cid, sha, bytes) in &self.0 {
+                    let via_sha = content::read(conn, sha)?.expect("readable by sha256");
+                    assert_eq!(&via_sha, bytes);
+                    let mut reader = content::open_by_id(conn, *cid)?;
+                    let mut via_id = Vec::new();
+                    std::io::Read::read_to_end(&mut reader, &mut via_id)?;
+                    assert_eq!(&via_id, bytes);
+                }
+                Ok(conn.query_row(
+                    "SELECT SUM(payload_size) FROM contents WHERE encoding = 4",
+                    [],
+                    |r| r.get(0),
+                )?)
+            }
+        }
+        let new_packed_sum = writer
+            .query(VerifyMigratedBlobs(expected_blobs.clone()))
+            .await
+            .unwrap();
+        assert!(
+            (new_packed_sum - pack_compressed_before).abs() <= packed_row_count_before,
+            "v134 packed payload_size sum ({new_packed_sum}) must track compressed pack ({pack_compressed_before})"
+        );
+
+        // Live continuation: inspect storage full scan, stream a new >64 KiB blob via blob_open,
+        // and compact_storage() cleanly on the upgraded schema.
+        let (summary, _) = inspect_with_tracker(&writer).await.unwrap();
+        assert!(summary.total_session_unique_bytes >= pack_compressed_before as u64);
+
+        let post_big: Vec<u8> = b"post-v134-blob-open-stream-0123456789\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(128_000)
+            .collect();
+        let post_sha = format!("sha256:{}", hex::encode(Sha256::digest(&post_big)));
+        struct PutPostStream(String, Vec<u8>);
+        impl maka_event_log::writeback::Statement for PutPostStream {
+            type Value = i64;
+            type Output = i64;
+            fn execute(
+                &self,
+                conn: &Connection,
+            ) -> Result<maka_event_log::writeback::Prepared<i64>, maka_event_log::StoreError>
+            {
+                let mut cur = std::io::Cursor::new(self.1.as_slice());
+                let cid = content::put_stream(conn, &self.0, self.1.len() as u64, &mut cur)?;
+                conn.execute(
+                    "INSERT INTO agent_queue_content_pins(session, request, content_id) VALUES ('sess-v133', 'req-1', ?1)",
+                    [cid],
+                )?;
+                Ok(maka_event_log::writeback::Prepared {
+                    value: cid,
+                    notification: maka_event_log::writeback::Notification::NONE,
+                    changed: true,
+                })
+            }
+            fn committed(value: i64) -> i64 {
+                value
+            }
+            fn isolated_rejection(_error: &maka_event_log::StoreError) -> bool {
+                false
+            }
+        }
+        let post_cid = writer
+            .write(PutPostStream(post_sha.clone(), post_big.clone()))
+            .await
+            .unwrap();
+        struct VerifyPostStream(i64, String);
+        impl maka_event_log::connection::Query for VerifyPostStream {
+            type Output = Vec<u8>;
+            fn execute(self, conn: &Connection) -> Result<Vec<u8>, maka_event_log::StoreError> {
+                let got = content::read(conn, &self.1)?.expect("post-v134 stream readable");
+                let (ps, bl): (i64, i64) = conn.query_row(
+                    "SELECT payload_size, length(payload) FROM contents WHERE id = ?1",
+                    [self.0],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(ps, bl);
+                Ok(got)
+            }
+        }
+        let read_post = writer
+            .query(VerifyPostStream(post_cid, post_sha))
+            .await
+            .unwrap();
+        assert_eq!(read_post, post_big);
+
+        root.compact_storage().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+}
+
+fn revert_v134_contents_layout(c: &rusqlite::Connection) {
+    c.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;
+             DROP TRIGGER IF EXISTS content_encoding_valid;
+             DROP TRIGGER IF EXISTS content_immutable;
+             DROP TRIGGER IF EXISTS contents_delete_loose;
+             DROP TRIGGER IF EXISTS contents_pack_delete_loose;
+             CREATE TABLE contents_v133 (
+                 id INTEGER PRIMARY KEY,
+                 content_sha256 TEXT NOT NULL UNIQUE,
+                 payload BLOB NOT NULL,
+                 encoding INTEGER NOT NULL DEFAULT 0,
+                 logical_bytes INTEGER,
+                 pack_id INTEGER REFERENCES content_packs(id),
+                 loose_id INTEGER REFERENCES loose_contents(id)
+             );
+             INSERT INTO contents_v133(id, content_sha256, payload, encoding, logical_bytes, pack_id, loose_id)
+             SELECT id, content_sha256, payload, encoding, logical_bytes, pack_id, loose_id FROM contents;
+             DROP TABLE contents;
+             ALTER TABLE contents_v133 RENAME TO contents;
+             PRAGMA legacy_alter_table = OFF;
+             CREATE INDEX contents_pack_id ON contents(pack_id) WHERE pack_id IS NOT NULL;
+             CREATE INDEX contents_loose_id ON contents(loose_id) WHERE loose_id IS NOT NULL;
+             CREATE TABLE content_payload_sizes (
+                 id INTEGER PRIMARY KEY,
+                 payload_bytes INTEGER NOT NULL
+             );
+             INSERT INTO content_payload_sizes(id, payload_bytes)
+             SELECT id, CASE WHEN encoding = 5 AND loose_id IS NOT NULL
+                 THEN COALESCE((SELECT length(l.payload) FROM loose_contents l WHERE l.id = contents.loose_id), length(payload))
+                 ELSE length(payload) END
+             FROM contents;
+             CREATE TRIGGER content_encoding_valid BEFORE INSERT ON contents
+             WHEN COALESCE(
+                 (NEW.encoding = 0 AND NEW.logical_bytes IS NULL AND NEW.pack_id IS NULL AND NEW.loose_id IS NULL)
+                 OR (NEW.encoding IN (1, 2, 3) AND NEW.logical_bytes IS NOT NULL AND NEW.logical_bytes >= 0 AND NEW.pack_id IS NULL AND NEW.loose_id IS NULL)
+                 OR (NEW.encoding = 4 AND NEW.logical_bytes IS NOT NULL AND NEW.logical_bytes >= 0 AND NEW.pack_id IS NOT NULL AND NEW.loose_id IS NULL AND length(NEW.payload) = 20)
+                 OR (NEW.encoding = 5 AND NEW.logical_bytes IS NOT NULL AND NEW.logical_bytes >= 0 AND NEW.pack_id IS NULL AND NEW.loose_id IS NOT NULL AND length(NEW.payload) = 8),
+                 0
+             ) = 0
+             BEGIN SELECT RAISE(ABORT, 'invalid content encoding'); END;
+             CREATE TRIGGER content_immutable BEFORE UPDATE ON contents
+             WHEN COALESCE(
+                 (OLD.encoding = 0 AND OLD.logical_bytes IS NULL AND OLD.pack_id IS NULL AND OLD.loose_id IS NULL AND NEW.id = OLD.id AND NEW.content_sha256 = OLD.content_sha256 AND NEW.logical_bytes = length(OLD.payload) AND NEW.pack_id IS NULL AND NEW.loose_id IS NULL AND length(NEW.payload) < length(OLD.payload) AND CASE WHEN NEW.encoding IN (1, 3) THEN maka_content_bytes(NEW.payload, NEW.encoding) = OLD.payload WHEN NEW.encoding = 2 THEN length(OLD.payload) > 65536 ELSE 0 END)
+                 OR (OLD.encoding IN (0, 1, 2, 3) AND OLD.pack_id IS NULL AND OLD.loose_id IS NULL AND NEW.id = OLD.id AND NEW.content_sha256 = OLD.content_sha256 AND NEW.encoding = 4 AND NEW.pack_id IS NOT NULL AND NEW.loose_id IS NULL AND length(NEW.payload) = 20 AND NEW.logical_bytes = COALESCE(OLD.logical_bytes, length(OLD.payload)) AND EXISTS(SELECT 1 FROM content_packs p WHERE p.id = NEW.pack_id))
+                 OR (OLD.encoding = 5 AND OLD.pack_id IS NULL AND OLD.loose_id IS NOT NULL AND NEW.id = OLD.id AND NEW.content_sha256 = OLD.content_sha256 AND NEW.encoding = 4 AND NEW.pack_id IS NOT NULL AND NEW.loose_id IS NULL AND length(NEW.payload) = 20 AND NEW.logical_bytes = OLD.logical_bytes AND EXISTS(SELECT 1 FROM content_packs p WHERE p.id = NEW.pack_id))
+                 OR (OLD.encoding = 4 AND OLD.pack_id IS NOT NULL AND OLD.loose_id IS NULL AND NEW.id = OLD.id AND NEW.content_sha256 = OLD.content_sha256 AND NEW.encoding = 4 AND NEW.pack_id IS NOT NULL AND NEW.pack_id != OLD.pack_id AND NEW.loose_id IS NULL AND length(NEW.payload) = 20 AND NEW.logical_bytes = OLD.logical_bytes AND EXISTS(SELECT 1 FROM content_packs p WHERE p.id = NEW.pack_id)),
+                 0
+             ) = 0
+             BEGIN SELECT RAISE(ABORT, 'content is immutable'); END;
+             CREATE TRIGGER contents_delete_loose AFTER DELETE ON contents WHEN OLD.loose_id IS NOT NULL
+             BEGIN DELETE FROM loose_contents WHERE id = OLD.loose_id; END;
+             CREATE TRIGGER contents_pack_delete_loose AFTER UPDATE OF loose_id ON contents WHEN OLD.loose_id IS NOT NULL AND NEW.loose_id IS NULL
+             BEGIN DELETE FROM loose_contents WHERE id = OLD.loose_id; END;
+             CREATE TRIGGER content_payload_sizes_insert AFTER INSERT ON contents BEGIN
+                 INSERT OR REPLACE INTO content_payload_sizes(id, payload_bytes) VALUES (NEW.id, CASE WHEN NEW.encoding = 5 AND NEW.loose_id IS NOT NULL THEN COALESCE((SELECT length(l.payload) FROM loose_contents l WHERE l.id = NEW.loose_id), length(NEW.payload)) ELSE length(NEW.payload) END);
+             END;
+             CREATE TRIGGER content_payload_sizes_update AFTER UPDATE OF payload ON contents BEGIN
+                 INSERT OR REPLACE INTO content_payload_sizes(id, payload_bytes) VALUES (NEW.id, length(NEW.payload));
+             END;
+             CREATE TRIGGER content_payload_sizes_delete AFTER DELETE ON contents BEGIN
+                 DELETE FROM content_payload_sizes WHERE id = OLD.id;
+             END;
+             DELETE FROM _sqlx_migrations WHERE version = 134;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
 }

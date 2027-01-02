@@ -298,8 +298,9 @@ impl RootStore {
             .await
     }
 
-    /// Measure page-level SQLite storage for tables/indexes matching `include` via
-    /// per-table `dbstat` queries (`aggregate=TRUE`), skipping large unrequested tables.
+    /// Measure page-level SQLite storage aggregated by owning table name (`sqlite_master.tbl_name`)
+    /// for tables whose name matches `include`. Each table/index B-tree runs in its own bounded
+    /// reader job so multi-GB `dbstat` scans never pin WAL checkpoints or `wait_reader_barrier()`.
     pub async fn storage_database_table_bytes<F>(
         &self,
         include: F,
@@ -307,10 +308,28 @@ impl RootStore {
     where
         F: Fn(&str) -> bool + Send + 'static,
     {
-        self.log
+        let Some(targets) = self
+            .log
             .connection
-            .read(move |connection| read_filtered_dbstat_table_bytes(connection, &include))
-            .await
+            .read(move |connection| list_filtered_dbstat_objects(connection, &include))
+            .await?
+        else {
+            return Ok((false, BTreeMap::new()));
+        };
+
+        let mut map = BTreeMap::new();
+        for (object_name, table_name) in targets {
+            let size = self
+                .log
+                .connection
+                .read(move |connection| read_single_dbstat_object_bytes(connection, &object_name))
+                .await?;
+            if size > 0 {
+                let entry = map.entry(table_name).or_insert(0u64);
+                *entry = entry.saturating_add(size);
+            }
+        }
+        Ok((true, map))
     }
 
     /// Inspect runtime SQLite physical files, page-level table sizes (via dbstat),
@@ -332,13 +351,13 @@ impl RootStore {
             .read(move |connection| {
                 let quick = read_quick_database_stats(connection, db_bytes, wal_bytes, shm_bytes)?;
                 let contents_total_bytes: i64 = connection.query_row(
-                    "SELECT COALESCE(SUM(payload_bytes), 0) FROM content_payload_sizes",
+                    "SELECT COALESCE(SUM(payload_size), 0) FROM contents",
                     [],
                     |row| row.get(0),
                 )?;
                 let operation_content_bytes: i64 = connection.query_row(
-                    "SELECT COALESCE(SUM(c.payload_bytes), 0)
-                     FROM content_payload_sizes c
+                    "SELECT COALESCE(SUM(c.payload_size), 0)
+                     FROM contents c
                      WHERE c.id IN (
                          SELECT DISTINCT outcome_content_id
                          FROM application_operations
@@ -855,8 +874,8 @@ fn read_quick_database_stats(
             row.get(0)
         })?;
     let installed_packages_unique_content_bytes: i64 = connection.query_row(
-        "SELECT COALESCE(SUM(c.payload_bytes), 0)
-         FROM content_payload_sizes c
+        "SELECT COALESCE(SUM(c.payload_size), 0)
+         FROM contents c
          WHERE c.id IN (
              SELECT DISTINCT content_id
              FROM application_package_files
@@ -993,39 +1012,44 @@ pub(crate) fn read_contents_mergeable_slack(
     Ok(Some((contents_pgsize, mergeable_slack, live_db_bytes)))
 }
 
-fn read_filtered_dbstat_table_bytes(
+fn list_filtered_dbstat_objects(
     connection: &Connection,
     include: &dyn Fn(&str) -> bool,
-) -> Result<(bool, BTreeMap<String, u64>), StoreError> {
-    let mut master = connection.prepare(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND name IS NOT NULL",
-    )?;
-    let mut target_names = Vec::new();
-    for row in master.query_map([], |row| row.get::<_, String>(0))? {
-        let name = row?;
-        if include(&name) {
-            target_names.push(name);
-        }
-    }
-
-    let mut stmt = match connection.prepare(
-        "SELECT COALESCE(CAST(pgsize AS INTEGER), 0) FROM dbstat WHERE name = ?1 AND aggregate=TRUE",
-    ) {
-        Ok(stmt) => stmt,
-        Err(err) if is_missing_dbstat_vtab(&err) => return Ok((false, BTreeMap::new())),
+) -> Result<Option<Vec<(String, String)>>, StoreError> {
+    match connection.prepare_cached("SELECT 0 FROM dbstat WHERE 0") {
+        Ok(_) => {}
+        Err(err) if is_missing_dbstat_vtab(&err) => return Ok(None),
         Err(err) => return Err(err.into()),
-    };
-    let mut map = BTreeMap::new();
-    for name in target_names {
-        let size: i64 = stmt
-            .query_row([name.as_str()], |row| row.get(0))
-            .optional()?
-            .unwrap_or(0);
-        if size > 0 {
-            map.insert(name, size as u64);
+    }
+    let mut master = connection.prepare_cached(
+        "SELECT name, tbl_name
+         FROM sqlite_master
+         WHERE type IN ('table', 'index') AND name IS NOT NULL AND tbl_name IS NOT NULL",
+    )?;
+    let mut targets = Vec::new();
+    for row in master.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (name, tbl_name) = row?;
+        if include(&tbl_name) {
+            targets.push((name, tbl_name));
         }
     }
-    Ok((true, map))
+    Ok(Some(targets))
+}
+
+fn read_single_dbstat_object_bytes(
+    connection: &Connection,
+    object_name: &str,
+) -> Result<u64, StoreError> {
+    let size: i64 = connection
+        .prepare_cached(
+            "SELECT COALESCE(CAST(pgsize AS INTEGER), 0) FROM dbstat WHERE name = ?1 AND aggregate=TRUE",
+        )?
+        .query_row([object_name], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    Ok(size.max(0) as u64)
 }
 
 fn read_installed_packages(
@@ -1048,8 +1072,8 @@ fn read_installed_packages(
                  WHERE f.id = p.id
              ) AS file_count,
              COALESCE((
-                 SELECT SUM(c.payload_bytes)
-                 FROM content_payload_sizes c
+                 SELECT SUM(c.payload_size)
+                 FROM contents c
                  WHERE c.id IN (
                      SELECT DISTINCT f.content_id
                      FROM application_package_files f
@@ -2095,9 +2119,9 @@ mod tests {
                     payload.extend(std::iter::repeat_n(b'x', 220));
                     let digest = hex::encode(Sha256::digest(&payload));
                     let id: i64 = tx.query_row(
-                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes)
-                         VALUES (?1, ?2, 0, NULL) RETURNING id",
-                        params![digest, payload],
+                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, payload_size)
+                         VALUES (?1, ?2, 0, NULL, ?3) RETURNING id",
+                        params![digest, payload, payload.len() as i64],
                         |r| r.get(0),
                     )?;
                     rows.push((id, digest, payload));
@@ -2216,9 +2240,9 @@ mod tests {
                     let payload = next_blob(len);
                     let digest = hex::encode(Sha256::digest(&payload));
                     tx.execute(
-                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes)
-                         VALUES (?1, ?2, 0, NULL)",
-                        params![digest, payload],
+                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, payload_size)
+                         VALUES (?1, ?2, 0, NULL, ?3)",
+                        params![digest, payload, payload.len() as i64],
                     )?;
                 }
                 tx.execute(

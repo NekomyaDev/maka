@@ -177,7 +177,7 @@ fn archive_only_quiescent_branches_and_invalidate_room_and_catalog_views() {
     let owner = json!({"deployment":Uuid::new_v4(),"namespace":[Uuid::new_v4()]}).to_string();
     let spec = crate::ContentBlob::json(&json!({}))
         .unwrap()
-        .store(&db)
+        .store_v94_to_v133(&db)
         .unwrap();
     for (id, parent) in [
         ("done", "manager"),

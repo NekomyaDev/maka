@@ -299,7 +299,7 @@ fn persist_upgraded_packages(
         insert_pkg.execute(params![&entry.id, &entry.current_rev])?;
         let manifest_bytes = serde_json::to_vec(&entry.manifest)?;
         let digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
-        let manifest_content_id = crate::content::put(c, &digest, &manifest_bytes)?;
+        let manifest_content_id = crate::content::put_pre_v94(c, &digest, &manifest_bytes)?;
         insert_file.execute(params![
             &entry.id,
             &entry.current_rev,

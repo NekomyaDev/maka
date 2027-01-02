@@ -102,7 +102,7 @@ async fn upgrade_retires_approvals_and_settles_only_unresolved_computer_calls()
         20
     );
     let run = Uuid::new_v4().to_string();
-    let spec = content::put(
+    let spec = content::put_v94_to_v133(
         &c,
         &maka_agent_facts::artifact::content_digest(b"{}"),
         b"{}",
@@ -383,7 +383,7 @@ async fn upgrade_binds_and_observes_pending_cua_repl_from_original_intent()
     ];
     let db = owner.canonical_path().join(ROOT_DATABASE);
     Connection::open(&db)?
-        .execute_batch("ALTER TABLE agent_runs ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0")?;
+        .execute_batch("ALTER TABLE agent_runs ADD COLUMN realtime INTEGER NOT NULL DEFAULT 0; ALTER TABLE contents ADD COLUMN payload_size INTEGER;")?;
     let head = {
         let data = old.data_writer()?;
         let store = Store::new(data.clone(), DriverDomain::new(data)?)?;

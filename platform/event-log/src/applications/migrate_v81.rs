@@ -216,7 +216,7 @@ mod tests {
 
         let meta_bytes = serde_json::to_vec(&installation_json).unwrap();
         let digest = format!("sha256:{}", hex::encode(Sha256::digest(&meta_bytes)));
-        let content_id = crate::content::put(&conn, &digest, &meta_bytes).unwrap();
+        let content_id = crate::content::put_pre_v94(&conn, &digest, &meta_bytes).unwrap();
         conn.execute(
             "INSERT INTO application_packages(id, revision) VALUES (?1, ?2)",
             params![BASELINE_ID, baseline_rev],

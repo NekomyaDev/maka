@@ -48,7 +48,7 @@ const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
 const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
 const WORKTREE_SCAN_MAX_THREADS: usize = 8;
 const DISK_CACHE_FILE: &str = ".storage-dbstat-cache-v1.json";
-const DISK_CACHE_VERSION: u32 = 1;
+const DISK_CACHE_VERSION: u32 = 2;
 /// Databases <= 128 MiB run filtered `dbstat` synchronously (< 20 ms).
 /// Multi-GB databases serve cached `table_bytes` immediately and refresh asynchronously.
 const SYNC_DBSTAT_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -481,27 +481,43 @@ async fn cached_agent_summary(
     Ok(summary)
 }
 
+/// Map SQLite autoindex names (`sqlite_autoindex_<table>_<n>`) back to their owning table
+/// so direct/cached `dbstat` keys classify identically to `sqlite_master.tbl_name`.
+fn logical_table_name(name: &str) -> &str {
+    let Some(rest) = name.strip_prefix("sqlite_autoindex_") else {
+        return name;
+    };
+    let Some((table, suffix)) = rest.rsplit_once('_') else {
+        return name;
+    };
+    if !table.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        table
+    } else {
+        name
+    }
+}
+
 fn is_contents_storage_object(name: &str) -> bool {
-    name == "contents"
-        || name.starts_with("sqlite_autoindex_contents")
-        || name == "content_payload_sizes"
-        || name == "content_packs"
-        || name == "content_packs_gc"
-        || name == "contents_pack_id"
-        || name == "content_pack_state"
-        || name == "loose_contents"
-        || name == "contents_loose_id"
+    let logical = logical_table_name(name);
+    logical == "contents"
+        || logical == "content_packs"
+        || logical == "content_packs_gc"
+        || logical == "contents_pack_id"
+        || logical == "content_pack_state"
+        || logical == "loose_contents"
+        || logical == "contents_loose_id"
 }
 
 fn should_measure_dbstat_table(name: &str) -> bool {
-    if is_contents_storage_object(name) {
+    let logical = logical_table_name(name);
+    if is_contents_storage_object(logical) {
         return false;
     }
-    is_search_index_table(name)
-        || is_memory_table(name)
-        || is_plugin_table(name)
-        || is_checkpoint_table(name)
-        || is_conversation_table(name)
+    is_search_index_table(logical)
+        || is_memory_table(logical)
+        || is_plugin_table(logical)
+        || is_checkpoint_table(logical)
+        || is_conversation_table(logical)
 }
 
 /// Bidirectional drift predicate for `dbstat` cache freshness.
@@ -1897,18 +1913,19 @@ fn assemble_overview(
     let mut system_table_bytes = 0u64;
 
     for (name, bytes) in table_bytes {
-        if is_contents_storage_object(name) {
+        let logical = logical_table_name(name);
+        if is_contents_storage_object(logical) {
             continue;
         }
-        if is_search_index_table(name) {
+        if is_search_index_table(logical) {
             search_index_bytes = search_index_bytes.saturating_add(*bytes);
-        } else if is_memory_table(name) {
+        } else if is_memory_table(logical) {
             memory_bytes = memory_bytes.saturating_add(*bytes);
-        } else if is_plugin_table(name) {
+        } else if is_plugin_table(logical) {
             plugin_table_bytes = plugin_table_bytes.saturating_add(*bytes);
-        } else if is_checkpoint_table(name) {
+        } else if is_checkpoint_table(logical) {
             checkpoint_table_bytes = checkpoint_table_bytes.saturating_add(*bytes);
-        } else if is_conversation_table(name) {
+        } else if is_conversation_table(logical) {
             conversation_table_bytes = conversation_table_bytes.saturating_add(*bytes);
         } else {
             system_table_bytes = system_table_bytes.saturating_add(*bytes);
@@ -3568,5 +3585,112 @@ mod host_log_storage_tests {
             "expected deployments + runtime-hosts non-log bytes, got {}",
             raw.peripheral_managed_bytes
         );
+    }
+
+    #[test]
+    fn sqlite_autoindex_objects_attribute_to_owning_category_not_system() {
+        assert_eq!(
+            logical_table_name("sqlite_autoindex_agent_facts_1"),
+            "agent_facts"
+        );
+        assert_eq!(
+            logical_table_name("sqlite_autoindex_agent_recall_messages_2"),
+            "agent_recall_messages"
+        );
+        assert!(should_measure_dbstat_table(
+            "sqlite_autoindex_agent_facts_1"
+        ));
+        assert!(should_measure_dbstat_table(
+            "sqlite_autoindex_agent_recall_messages_1"
+        ));
+        assert!(should_measure_dbstat_table(
+            "sqlite_autoindex_baka_memories_1"
+        ));
+        assert!(!should_measure_dbstat_table("sqlite_autoindex_contents_1"));
+        assert!(!should_measure_dbstat_table(
+            "sqlite_autoindex_agent_session_archives_1"
+        ));
+
+        let mib = 1024 * 1024u64;
+        let db = QuickDatabaseStorageStats {
+            db_bytes: 1000 * mib,
+            wal_bytes: 0,
+            shm_bytes: 0,
+            page_size: 16384,
+            page_count: (1000 * mib) / 16384,
+            freelist_count: 0,
+            freelist_bytes: 0,
+            pending_content_releases: 0,
+            installed_packages_unique_content_bytes: 0,
+            installed_packages: vec![],
+            plugin_data_by_package: vec![],
+        };
+        let table_bytes = BTreeMap::from([
+            ("sqlite_autoindex_agent_facts_1".to_owned(), 300 * mib),
+            (
+                "sqlite_autoindex_agent_recall_messages_1".to_owned(),
+                100 * mib,
+            ),
+            ("sqlite_autoindex_contents_1".to_owned(), 80 * mib),
+            (
+                "sqlite_autoindex_agent_session_archives_1".to_owned(),
+                50 * mib,
+            ),
+        ]);
+        let ckpt = maka_event_log::root_store::CheckpointStorageOverview {
+            shared_storage: true,
+            total_bytes: 0,
+            objects_bytes: 0,
+            staging_bytes: 0,
+            object_count: 0,
+            orphan_bytes: 0,
+            orphan_object_count: 0,
+            orphan_session_count: 0,
+            active_operation_count: 0,
+            sessions: vec![],
+        };
+        let fs_scan = FilesystemScan {
+            config_bytes: 0,
+            client_state_bytes: 0,
+            server_mirror_bytes: 0,
+            peripheral_managed_bytes: 0,
+            updates_cache_bytes: 0,
+            updates_cache_files: 0,
+            host_logs_bytes: 0,
+            host_logs_files: 0,
+            worktrees_total_bytes: 0,
+            worktrees_reclaimable_bytes: 0,
+            worktree_count: 0,
+            worktree_orphan_count: 0,
+            plugin_data_dirs: BTreeMap::new(),
+        };
+        let overview = assemble_overview(
+            Path::new("/tmp/root"),
+            &db,
+            true,
+            false,
+            &table_bytes,
+            &ckpt,
+            &AgentStorageSummary::default(),
+            &fs_scan,
+        );
+        let conv = overview
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::Conversations)
+            .unwrap();
+        let search = overview
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::SearchMemory)
+            .unwrap();
+        let sys = overview
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::System)
+            .unwrap();
+        assert_eq!(conv.bytes, 300 * mib);
+        assert_eq!(search.bytes, 100 * mib);
+        assert_eq!(sys.bytes, 600 * mib);
     }
 }
